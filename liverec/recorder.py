@@ -106,6 +106,7 @@ class RecordTask:
         self._huya_streak = 0
         self._no_data = False
         self._no_data_streak = 0
+        self._zero_streak = 0
         self._chunk_index = 0
         self._part_meta: list[dict[str, Any]] = []
         self._first_byte_at = 0.0
@@ -488,18 +489,22 @@ class RecordTask:
                             f"已回到等待开播，{interval}s 后重新检测")
                 await self._wait(interval)
                 continue
-            if self._no_data and self.size <= 0 and self._no_data_streak >= 2:
+            if self._no_data and self._no_data_streak >= 2:
                 # 线路一个字节都没出：不报错、不换线，直接回等待开播等下一轮检测。
                 self._no_data = False
                 self._no_data_streak = 0
                 await self._flush_parts_before_wait()
-                interval = cfg.check_interval()
+                interval = self._next_wait_interval()
                 self.status = "waiting"
                 self.error = ""
                 self.next_check_at = time.time() + interval
                 await self._stop_danmaku()
                 self.push(force=True)
-                log("INFO", f"{self.anchor or self.url} 回到等待开播，{interval}s 后重新检测")
+                tail = ""
+                if self._zero_streak >= 4:
+                    tail = (f"（接口显示在播，但已连续 {self._zero_streak} 次拉不到数据，"
+                            f"检测间隔放慢）")
+                log("INFO", f"{self.anchor or self.url} 回到等待开播，{interval}s 后重新检测{tail}")
                 await self._wait(interval)
                 continue
             if self.platform == "huya" and self.size > self._base_bytes:
@@ -561,6 +566,17 @@ class RecordTask:
         except asyncio.TimeoutError:
             pass
 
+    def _next_wait_interval(self) -> int:
+        """回到等待开播后隔多久再检测。
+
+        正常就是配置里的「开播检测间隔」；但如果是「接口说在播、实际拉不到数据」
+        这种反复失败（连续多次零字节），就逐级放慢，避免每分钟刷一条 WARN。
+        """
+        base = max(30, int(self.cfg.check_interval()))
+        # 前 3 次零字节还是正常节奏；之后每多 4 次加一倍，最多 3 倍
+        level = min(self._zero_streak // 4, 2)
+        return base * (1 + level)
+
     def _to_error(self, message: str) -> None:
         self.status = "error"
         self.error = message[:300]
@@ -582,7 +598,9 @@ class RecordTask:
     async def _record_once(self, stream_url: str, lines: list[str] | None = None) -> None:
         cfg = self.cfg
         self._no_data = False
-        self._no_data_streak = 0
+        # 注意：这里不清 _no_data_streak。它记的是「连续几次尝试都没拿到数据」，
+        # 每次尝试都清零的话，下面的「连续 2 次才回到等待开播」永远不会成立，
+        # 表现就是停播的房间每分钟刷一条「45 秒没有收到任何数据（第 1 次）」。
         fmt = cfg.save_format()
         split, split_time = self._split_config()
         self._split_time = split_time
@@ -758,8 +776,17 @@ class RecordTask:
                     self._no_data = True
                     # 连续两次都没出数据才回等待；只失败一次就先重试，别把整场打断。
                     self._no_data_streak += 1
-                    log("WARN", f"{anchor} {int(first_wait)} 秒没有收到任何数据"
-                                  f"（第 {self._no_data_streak} 次，连续 2 次才回到等待开播）")
+                    # 另有「连续多少次尝试一个字节都没拿到」，用来逐步拉长检测间隔，
+                    # 免得停播的房间每分钟刷一条 WARN。
+                    self._zero_streak += 1
+                    # 前两次用 WARN 提醒用户；再往后就是「接口说在播、实际拉不到数据」，
+                    # 属于会自己恢复的情况，降成 INFO，别让日志一直亮黄灯。
+                    if self._zero_streak <= 2:
+                        log("WARN", f"{anchor} {int(first_wait)} 秒没有收到任何数据"
+                                    f"（第 {self._no_data_streak} 次，连续 2 次才回到等待开播）")
+                    else:
+                        log("INFO", f"{anchor} 仍然拉不到数据（连续第 {self._zero_streak} 次），"
+                                    f"检测间隔已放慢")
                     if self._proc:
                         with contextlib.suppress(ProcessLookupError):
                             self._proc.terminate()
@@ -830,11 +857,16 @@ class RecordTask:
                 # base + (now - live_since) 会把同一段时间算两遍（时长瞬间跳高）。
                 self._live_since = time.time()
                 self._huya_stall_streak = 0
+                # 这一段拿到数据了：连续无数据计数从头算
+                self._no_data = False
+                self._no_data_streak = 0
+                self._zero_streak = 0
             # 只有一条线路，录到了就继续（虎牙走分片续录），没录到就回等待开播。
             healthy = chunk_bytes > 512 * 1024 or (code in (0, None) and self.elapsed >= 20)
             if chunk_bytes <= 0 and not self._stop.is_set():
                 self._no_data = True
                 self._no_data_streak += 1
+                self._zero_streak += 1
                 if self._last_error_lines:
                     log("WARN", f"{anchor} 这一段没出数据，ffmpeg 最后一行："
                                   f"{self._last_error_lines[-1]}")
@@ -1267,8 +1299,8 @@ class RecordTask:
             "end": time.time(),
             "dur": media_dur,
         })
-        log("INFO", f"{self.anchor or self.url} 记下第 {len(self._parts)} 个分段 "
-                    f"（{_fmt_size(size)}）：{os.path.basename(path)}")
+        # 这条只是内部记账（等这场结束统一拼接），对用户没有信息量，
+        # 而且分段一多就刷屏，所以不再写日志。
 
     async def _finish_session(self, blocking: bool = False,
                              force: bool = False) -> None:
