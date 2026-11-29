@@ -372,6 +372,9 @@ def _build_query_from(query: dict[str, str], uid: int, stream_name: str,
     ]
     if bitrate:
         params.append(("ratio", str(bitrate)))
+    # fm 必须留在 query 里：resign() 靠它重算 wsSecret，缺了就只能返回 None，
+    # HLS 中转就再也没法给播放列表续签（长时间录制后分片会整片拉不到）。
+    params.append(("fm", str(fm_raw)))
     return urlencode(params)
 
 

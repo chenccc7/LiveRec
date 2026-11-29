@@ -42,6 +42,9 @@ class _State:
         self.signer = signer
         self.segments: Dict[str, str] = {}
         self.last_text = ""
+        # 上游连续失败的次数：旧列表只能顶几次，不能无限回放（
+        # 否则 ffmpeg 永远在读一份过期的播放列表，表现为「录着录着就拉不到数据」）。
+        self.stale_count = 0
         self.lock = threading.Lock()
 
     def register(self, absolute: str) -> str:
@@ -162,14 +165,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._fail(502, b"upstream error")
             return
         if resp.status_code != 200:
-            # 拿不到新列表时，把上一次成功的内容再发一遍，让 ffmpeg 继续等新分片，
-            # 比直接 502 让整条记录断掉要好。
+            # 拿不到新列表时，把上一次成功的内容再发几次，让 ffmpeg 撑过偶发抖动；
+            # 但连续失败超过 4 次就返回 502 —— 让 ffmpeg 立刻报错退出更容易恢复：
+            # 录制端会重解析拿全新签名，而不是继续读一份已经没有新分片的旧列表。
+            state.stale_count += 1
             last = getattr(state, "last_text", "")
-            if last:
+            if last and state.stale_count <= 4:
                 self._send_playlist(state, last)
                 return
             self._fail(502, f"upstream {resp.status_code}".encode())
             return
+        state.stale_count = 0
         text = resp.text or ""
         # 主播放列表（master）指向的子列表常是「一次性」地址，透传必 403；
         # 这里自己跟一跳，把真正带分片的 media 列表取回来。
