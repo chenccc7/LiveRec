@@ -103,6 +103,22 @@ function fmtClock(ts) {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
+// 定时开启的倒计时：3 小时 05 分 → 3:05:00；不足 1 小时就只显示分秒
+function fmtCountdown(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  return h > 0 ? `${h}:${pad2(m)}:${pad2(ss)}` : `${pad2(m)}:${pad2(ss)}`;
+}
+
+// <input type="datetime-local"> 只认「本地时间、不带秒」的字符串
+function toLocalInput(ms) {
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 function fmtBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return `${n} B`;
@@ -441,7 +457,10 @@ function roomView(r) {
     qualityActual: r.qualityActual || '',
     note: r.note || '',
     checkSecs: Number(r.checkInterval) || Number(S.checkInterval) || 60,
-    nextCheck: Number(r.nextCheck) || 0
+    nextCheck: Number(r.nextCheck) || 0,
+    schedAt: Number(r.scheduledAt) || 0,
+    schedText: Number(r.scheduledAt)
+      ? fmtCountdown((tsMs(r.scheduledAt) - Date.now()) / 1000) : ''
   };
 }
 
@@ -539,6 +558,15 @@ function renderCard(r0) {
       <div class="dm-list" data-f="dmlist">${dmNodes(r.id)}</div>
     </div>` : '';
 
+  const schedOn = r.schedAt > 0;
+  const schedBtn = `<button class="ibtn sched${schedOn ? ' on' : ''}" data-act="sched"
+    title="${schedOn ? `修改定时开启（${r.schedText} 后开始录制）` : '定时开启录制'}">${svg(ICON.clock)}</button>`;
+  const schedBar = schedOn ? `<div class="schedbar">
+      ${svg(ICON.clock, 13)}
+      <span>定时开启：<b data-f="schedleft">${r.schedText}</b> 后开始录制
+        <em>（${fmtClock(r.schedAt)}）</em></span>
+      <button class="sbtn" data-act="sched-cancel">取消</button>
+    </div>` : '';
   const folderBtn = `<button class="ibtn" data-act="folder" title="打开录制目录">${svg(ICON.folder)}</button>`;
   const liveBtn = `<button class="ibtn" data-act="live" title="打开直播页">${svg(ICON.eye)}</button>`;
   const editBtn = `<button class="ibtn" data-act="edit" title="编辑">${svg(ICON.edit)}</button>`;
@@ -548,13 +576,13 @@ function renderCard(r0) {
   const actions = rec
     ? `<button class="ibtn stop" data-act="stop" title="停止录制">${svg(ICON.stop)}</button>${liveBtn}${folderBtn}<div class="spacer"></div>${editBtn}${delBtn}`
     : wait
-      ? `<button class="ibtn" data-act="retry" title="立即检测一次">${svg(ICON.retry)}</button><button class="ibtn" data-act="stop" title="暂停监测">${svg(ICON.pause)}</button>${folderBtn}<div class="spacer"></div>${editBtn}${delBtn}`
+      ? `<button class="ibtn" data-act="retry" title="立即检测一次">${svg(ICON.retry)}</button><button class="ibtn" data-act="stop" title="暂停监测">${svg(ICON.pause)}</button>${schedBtn}${folderBtn}<div class="spacer"></div>${editBtn}${delBtn}`
       : err
-        ? `<button class="ibtn" data-act="retry" title="重试">${svg(ICON.retry)}</button>${folderBtn}<div class="spacer"></div>${editBtn}${delBtn}`
-        : `<button class="ibtn" data-act="start" title="开始录制">${svg(ICON.play)}</button>${folderBtn}<div class="spacer"></div>${editBtn}${delBtn}`;
+        ? `<button class="ibtn" data-act="retry" title="重试">${svg(ICON.retry)}</button>${schedBtn}${folderBtn}<div class="spacer"></div>${editBtn}${delBtn}`
+        : `<button class="ibtn" data-act="start" title="开始录制">${svg(ICON.play)}</button>${schedBtn}${folderBtn}<div class="spacer"></div>${editBtn}${delBtn}`;
 
   return `
-  <article class="card ${r.status}" data-id="${r.id}" data-status="${r.status}" data-qnote="${escapeHtml(r.qualityNote)}" data-note="${escapeHtml(r.note || '')}" data-auto="${r.unattended ? '1' : '0'}" data-dm="${r.danmaku ? '1' : '0'}">
+  <article class="card ${r.status}" data-id="${r.id}" data-status="${r.status}" data-qnote="${escapeHtml(r.qualityNote)}" data-note="${escapeHtml(r.note || '')}" data-auto="${r.unattended ? '1' : '0'}" data-dm="${r.danmaku ? '1' : '0'}" data-sched="${schedOn ? '1' : '0'}">
     <div class="chead">
       ${statusHtml}
       <div class="spacer"></div>
@@ -567,6 +595,7 @@ function renderCard(r0) {
         <div class="title">${escapeHtml(r.title || '——')}</div>
       </div>
     </div>
+    ${schedBar}
     ${body}
     ${dmHtml}
     <div class="cact">${actions}</div>
@@ -623,6 +652,7 @@ function patchRoom(snap) {
     (card.dataset.note || '') !== view.note ||
     (card.dataset.auto || '1') !== (view.unattended ? '1' : '0') ||
     (card.dataset.dm || '1') !== (view.danmaku ? '1' : '0') ||
+    (card.dataset.sched || '0') !== (view.schedAt > 0 ? '1' : '0') ||
     (card.querySelector('.dm') !== null) !== (view.status === 'recording' || Number(view.danmakuCount) > 0);
 
   if (needRerender) {
@@ -659,6 +689,10 @@ function patchRoom(snap) {
   const titleEl = card.querySelector('.who .title');
   if (titleEl && view.title) titleEl.textContent = view.title;
   set('[data-f="check"]', checkText(view));
+  const schedEl = card.querySelector('[data-f="schedleft"]');
+  if (schedEl && view.schedAt) {
+    schedEl.textContent = fmtCountdown((tsMs(view.schedAt) - Date.now()) / 1000);
+  }
 }
 
 /* ── 弹幕 ──────────────────────────────────────────── */
@@ -708,6 +742,21 @@ $('#grid').addEventListener('click', async ev => {
   }
 
   // 卡片标签里的「自动 / 手动」：每张卡独立的无人值守开关
+
+  // 定时条上的「取消」：直接清掉，不用开弹窗
+  const cancelSched = ev.target.closest('[data-act="sched-cancel"]');
+  if (cancelSched) {
+    const card = cancelSched.closest('.card');
+    const rid = String(card.dataset.id);
+    cancelSched.disabled = true;
+    try {
+      await api(`/api/rooms/${rid}/schedule`, { method: 'POST', body: { at: 0 } });
+    } catch (err) {
+      pushLocalLog('ERROR', `取消失败：${err.message}`);
+      cancelSched.disabled = false;
+    }
+    return;
+  }
 
   const btn = ev.target.closest('.ibtn');
   if (!btn) return;
@@ -765,7 +814,102 @@ $('#grid').addEventListener('click', async ev => {
     return;
   }
   if (act === 'edit') openAdd(room);
+  if (act === 'sched') openSched(room);
 });
+
+/* ── 定时开启录制 ─────────────────────────────────── */
+function openSched(room) {
+  const old = $('#sched-mask');
+  if (old) old.remove();
+
+  const cur = Number(room.scheduledAt) ? tsMs(room.scheduledAt) : 0;
+  const def = cur || (Date.now() + 3 * 3600 * 1000);
+  const presets = [[30, '30 分钟'], [60, '1 小时'], [180, '3 小时'], [360, '6 小时']];
+
+  const wrap = document.createElement('div');
+  wrap.id = 'sched-mask';
+  wrap.className = 'mask show';
+  wrap.innerHTML = `
+  <div class="modal" style="width:470px">
+    <div class="mhead">
+      <div><b>定时开启录制</b>
+        <span style="color:#5b6579;font-size:12px">${escapeHtml(room.anchor || '这个直播间')}</span></div>
+      <button class="x" data-close="1">✕</button>
+    </div>
+    <div class="mbody" style="padding:6px 22px 10px">
+      <div class="shint">到点自动点「开始录制」；到点时如果已经在录或正在监测，会跳过这一次。</div>
+      <div class="schips">
+        ${presets.map(([min, label]) => `<button class="schip" type="button" data-min="${min}">${label}后</button>`).join('')}
+      </div>
+      <label class="fld" style="display:flex;flex-direction:column;gap:6px">
+        <span style="font-size:12px;color:#8b95a8">具体时间（本机时间）</span>
+        <input id="sched-at" type="datetime-local" value="${toLocalInput(def)}"
+               style="background:#0d1119;border:1px solid #232b39;border-radius:8px;color:#e6ebf3;padding:9px 10px;font-size:13px;font-family:inherit;outline:none">
+      </label>
+      <div class="shint" id="sched-tip"></div>
+    </div>
+    <div class="mfoot">
+      <div style="display:flex;gap:10px;margin-left:auto">
+        ${cur ? '<button class="btn ghost" data-cancel="1">取消定时</button>' : ''}
+        <button class="btn" data-close="1">关闭</button>
+        <button class="btn accent" data-ok="1">确定</button>
+      </div>
+    </div>
+  </div>`;
+  document.body.appendChild(wrap);
+
+  const input = wrap.querySelector('#sched-at');
+  const tip = wrap.querySelector('#sched-tip');
+  const rid = String(room.id);
+  const paintTip = () => {
+    const ms = Date.parse(input.value || '');
+    if (!Number.isFinite(ms)) { tip.textContent = '请选择一个未来时间'; return; }
+    const left = Math.round((ms - Date.now()) / 1000);
+    tip.textContent = left > 0
+      ? `将在 ${fmtCountdown(left)} 后开始录制（${fmtClock(ms / 1000)}）`
+      : '这个时间已经过去了，换一个未来的时间';
+  };
+  paintTip();
+
+  wrap.querySelectorAll('.schip').forEach(chip => {
+    chip.onclick = () => {
+      const ms = Date.now() + Number(chip.dataset.min) * 60 * 1000;
+      input.value = toLocalInput(ms);
+      wrap.querySelectorAll('.schip').forEach(c => c.classList.toggle('on', c === chip));
+      paintTip();
+    };
+  });
+  input.oninput = () => {
+    wrap.querySelectorAll('.schip').forEach(c => c.classList.remove('on'));
+    paintTip();
+  };
+
+  const close = () => wrap.remove();
+  wrap.addEventListener('click', async ev => {
+    if (ev.target.closest('[data-close="1"]')) { close(); return; }
+    if (ev.target.closest('[data-cancel="1"]')) {
+      try {
+        await api(`/api/rooms/${rid}/schedule`, { method: 'POST', body: { at: 0 } });
+      } catch (err) { pushLocalLog('ERROR', `取消失败：${err.message}`); }
+      close();
+      return;
+    }
+    const ok = ev.target.closest('[data-ok="1"]');
+    if (!ok) return;
+    const ms = Date.parse(input.value || '');
+    if (!Number.isFinite(ms) || ms <= Date.now()) { paintTip(); return; }
+    ok.disabled = true;
+    try {
+      await api(`/api/rooms/${rid}/schedule`, {
+        method: 'POST', body: { at: Math.floor(ms / 1000) }
+      });
+      close();
+    } catch (err) {
+      pushLocalLog('ERROR', `设置定时失败：${err.message}`);
+      ok.disabled = false;
+    }
+  });
+}
 
 /* ── 顶栏：开始 / 停止 / 添加 / 设置 ───────────────── */
 function bindHeaderButtons() {
@@ -1313,6 +1457,23 @@ function injectStyle() {
   #settings-mask .ckout.format{color:#ffb020}
   #settings-mask .ckout.network,#settings-mask .ckout.empty{color:#8b95a8}
   #settings-mask .ckout.checking{color:#5b9dff}
+  /* 卡片上的定时开启：倒计时条 + 启动按钮 */
+  .schedbar{display:flex;align-items:center;gap:7px;margin:-2px 0 2px;padding:7px 9px;
+    border:1px solid #2a3a52;background:rgba(91,157,255,.07);border-radius:8px;
+    font-size:12px;color:#9fb6d8;line-height:1.5}
+  .schedbar svg{flex:0 0 auto;color:#7fb2ff}
+  .schedbar b{color:#cfe1ff;font-variant-numeric:tabular-nums}
+  .schedbar em{color:#6b7d99;font-style:normal}
+  .schedbar .sbtn{margin-left:auto;flex:0 0 auto;background:transparent;border:1px solid #2b3a52;
+    color:#8b95a8;border-radius:6px;font-size:11.5px;padding:2px 8px;cursor:pointer;font-family:inherit}
+  .schedbar .sbtn:hover{color:#e6ebf3;border-color:#3a4a66}
+  .ibtn.sched.on{color:#7fb2ff;border-color:#26405f;background:rgba(91,157,255,.1)}
+  #sched-mask .shint{font-size:11.5px;color:#6b7688;line-height:1.7;margin:2px 0 8px}
+  #sched-mask .schips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
+  #sched-mask .schip{background:#111823;border:1px solid #232b39;color:#9aa6b8;border-radius:999px;
+    padding:5px 12px;font-size:12px;cursor:pointer;font-family:inherit}
+  #sched-mask .schip:hover{border-color:#33405a;color:#c6d0e2}
+  #sched-mask .schip.on{color:#7fb2ff;border-color:#26405f;background:rgba(91,157,255,.12)}
   #mask .qnote{font-size:11.5px;line-height:1.6;color:#7b8698;margin:2px 0 10px;padding-left:1px}
   #mask .modal select[data-room]{border-color:#2a3a52}
   `;

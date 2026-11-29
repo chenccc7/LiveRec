@@ -81,6 +81,13 @@ class Manager:
             room.setdefault("unattended", bool(self.unattended))
             room.setdefault("splitMode", "default")
             room.setdefault("splitSeconds", 0)
+            # 定时开启：epoch 秒，0 = 没设置。过期超过 10 分钟的直接丢掉，
+            # 不然「定了 3 小时，机器关机两天后一开机就自己开录」会很意外。
+            at = float(room.get("scheduledAt") or 0)
+            if at and at <= time.time() - 600:
+                log("INFO", f"{room.get('anchor') or room.get('url')} 的定时开启已过期，已丢弃")
+                at = 0
+            room["scheduledAt"] = at
             room.setdefault("anchor", "")
             room.setdefault("title", "")
             if not str(room.get("anchor") or "").strip():
@@ -163,6 +170,8 @@ class Manager:
             "splitSeconds": max(0, int(split_seconds or 0)),
             # 实际解析到的画质（用户选原画、平台只给超清时就是「超清」），写进 URL_config.ini
             "qualityActual": (quality_actual or "").strip(),
+            # 定时开启录制（epoch 秒，0 = 未设置）
+            "scheduledAt": 0.0,
         }
         self.meta[rid] = room
         self._order.append(rid)
@@ -274,6 +283,63 @@ class Manager:
                     pass
             self.runtime.pop(rid, None)
             return await self._start_locked(rid)
+
+    # ---------- 定时开启 ----------
+    async def set_schedule(self, rid: str, at: float) -> dict[str, Any]:
+        """at = epoch 秒；0 表示取消。只在这里改，避免 patch 里混着写。"""
+        room = self.meta.get(rid)
+        if not room:
+            raise KeyError(rid)
+        at = float(at or 0)
+        if at > 0 and at <= time.time() + 5:
+            raise ValueError("定时时间必须晚于现在")
+        room["scheduledAt"] = at
+        self.save()
+        label = room.get("anchor") or rid
+        if at > 0:
+            when = time.strftime("%m-%d %H:%M:%S", time.localtime(at))
+            log("INFO", f"{label} 已设置定时开启：{when}（{int(at - time.time())} 秒后开始录制）")
+        else:
+            log("INFO", f"{label} 已取消定时开启")
+        self.broadcast({"type": "rooms"})
+        return {"ok": True, "scheduledAt": at}
+
+    async def _run_due_schedules(self) -> None:
+        """到点的房间：清掉定时，然后按「开始录制」处理一次。"""
+        now = time.time()
+        due = [rid for rid in self._order
+               if float(self.meta.get(rid, {}).get("scheduledAt") or 0) > 0
+               and float(self.meta[rid]["scheduledAt"]) <= now]
+        for rid in due:
+            room = self.meta.get(rid)
+            if not room:
+                continue
+            room["scheduledAt"] = 0.0
+            self.save()
+            label = room.get("anchor") or rid
+            snap = self.runtime.get(rid) or {}
+            status = str(snap.get("status") or "idle")
+            if status in ("recording", "waiting", "starting"):
+                log("INFO", f"{label} 定时时间到，但它已经在{'录制' if status == 'recording' else '监测'}，跳过")
+                self.broadcast({"type": "rooms"})
+                continue
+            log("INFO", f"{label} 定时时间到，开始录制")
+            try:
+                await self.start_room(rid)
+            except Exception as exc:  # noqa: BLE001 - 定时失败不能把调度循环带崩
+                log("WARN", f"{label} 定时开启失败：{exc}")
+            self.broadcast({"type": "rooms"})
+
+    async def schedule_loop(self) -> None:
+        """每秒看一眼有没有到点的定时（房间数量很少，开销可以忽略）。"""
+        while True:
+            try:
+                await asyncio.sleep(1)
+                await self._run_due_schedules()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                await asyncio.sleep(2)
 
     def _lock(self, rid: str) -> asyncio.Lock:
         """每个房间一把锁：连点「停止 → 开始」时不会让两个操作互相插队。"""
@@ -417,6 +483,7 @@ class Manager:
             snap["unattended"] = bool(room.get("unattended", bool(self.unattended)))
             snap["splitMode"] = str(room.get("splitMode") or "default")
             snap["splitSeconds"] = int(room.get("splitSeconds") or 0)
+            snap["scheduledAt"] = float(room.get("scheduledAt") or 0)
             # 画质以「正在跑的任务」为准：录制端开录前会按房间当前真实档位校正 quality，
             # 如果这里再用 meta 里的旧值覆盖回去，卡片显示的档位就会和实际录制的不一致。
             live_quality = snap.get("quality")

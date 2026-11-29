@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections import deque
 from contextlib import asynccontextmanager
 from typing import Any, Optional
@@ -97,6 +98,12 @@ class PreviewBody(BaseModel):
     quality: str | None = None
 
 
+class ScheduleBody(BaseModel):
+    # at = 绝对时间（epoch 秒）；delaySeconds = 还有多少秒后开始；at<=0 表示取消
+    at: float | None = None
+    delaySeconds: float | None = None
+
+
 class UnattendedBody(BaseModel):
     enabled: bool = True
 
@@ -188,10 +195,12 @@ def _on_manager_event(event: dict[str, Any]) -> None:
 async def lifespan(app: FastAPI):
     await _apply_startup()
     ticker = asyncio.create_task(_ticker())
+    scheduler = asyncio.create_task(manager.schedule_loop())
     try:
         yield
     finally:
         ticker.cancel()
+        scheduler.cancel()
         await manager.shutdown()
 
 
@@ -225,6 +234,7 @@ async def _ticker() -> None:
                     "nextCheck": snap.get("nextCheck"),
                     "checkInterval": snap.get("checkInterval"),
                     "unattended": snap.get("unattended"),
+                    "scheduledAt": snap.get("scheduledAt"),
                 })
             await hub.broadcast({"type": "tick", "stats": manager.stats(), "rooms": rooms})
         except asyncio.CancelledError:
@@ -399,6 +409,25 @@ async def api_start(rid: str):
 @app.post("/api/rooms/{rid}/stop")
 async def api_stop(rid: str):
     return {"ok": True, "room": await manager.stop_room(rid)}
+
+
+@app.post("/api/rooms/{rid}/schedule")
+async def api_schedule(rid: str, body: ScheduleBody):
+    """定时开启录制：at 给绝对时间（epoch 秒），delaySeconds 给「还有多少秒」。at<=0 取消。"""
+    if rid not in manager.meta:
+        raise HTTPException(status_code=404, detail="房间不存在")
+    if body.at is not None:
+        at = float(body.at)
+    elif body.delaySeconds is not None:
+        at = time.time() + float(body.delaySeconds)
+    else:
+        raise HTTPException(status_code=400, detail="需要 at 或 delaySeconds")
+    try:
+        result = await manager.set_schedule(rid, at)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await hub.broadcast({"type": "rooms", "rooms": manager.snapshot()})
+    return result
 
 
 @app.post("/api/rooms/{rid}/retry")
