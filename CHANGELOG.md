@@ -143,6 +143,20 @@
 - **设置里的路径跟着文件夹走**：config.ini 里的保存路径 / 弹幕路径 / ffmpeg 路径，只要在程序目录内就存成相对路径（如 data\downloads），整个文件夹搬走后自动指向新位置；老版本留下的绝对路径在启动时自动改写成相对路径；程序目录之外的路径（如 E:\rec）保持绝对路径不变。
 # 更新日志
 
+## v0.3.0 · 2026-12-01
+
+### 虎牙「取流 → 续段」判定重做成两层模型
+
+- **线路层**只回答「这条线路还能不能出数据」：8 秒没有写入、或这一段零字节 → 换下一条线路
+  （游标推进、`probe=True` 跳过死线、死线进 300 秒黑名单），退避 1 → 2 → 4 → 8 → 15 秒；
+  **不再重启录制**，也不换文件名前缀、不清体积。
+- **场层**只回答「主播还在不在播」：每 60 秒问一次 `mp.huya.com`，接口说已下播才合并落盘、回等待开播。
+- 删掉 5 个互相打架的失败计数器（`_huya_stall_streak` / `_no_data_streak` / `_zero_streak` /
+  `_huya_streak` / `_auto_restarts`）与整套「自动重启 5 次」，只留一个 `_line_fails` 控制换线退避。
+- 判定从 `_run()` 4 处 + `_record_once()` 4 处收敛到 `_huya_tick()` 一处；虎牙不再因为线路问题
+  离开「录制中」，也不会再出现「上游抽风 2 分钟就烧完 5 次重启额度」。
+- `docs/flow.md` 按 v0.3.0 重写（两层模型、`_huya_tick`、合并链路、常量表、与 v0.2.9 的差异）。
+
 版本号规则：`v0.x.y` 递增，统一用 `git tag` 打标签；exe 只在明确要求时才上传到 GitHub Releases。
 
 - **打包改为文件夹模式（onedir）**：`LiveRec.spec` 从单文件改为 `EXE(exclude_binaries=True) + COLLECT`，产物是 `dist\LiveRec\`（`LiveRec.exe` 17.8MB + `_internal\` 含内置 ffmpeg 105MB）。好处：启动不再往临时目录解压 100MB+，1～2 秒出控制台；目录结构透明（`_internal\bin\ffmpeg.exe`、`data\`、`data\manifests\`）；坏处：分发要整个文件夹（不能只拷 exe）。`run.py::_prepare_frozen_runtime()` 同时兼容两种模式：文件夹模式只把工作目录切到 exe 目录并记一行「程序目录：…」，单文件模式才去清 `runtime\_MEIxxxx` 残留。

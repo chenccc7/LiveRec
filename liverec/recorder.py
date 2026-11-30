@@ -77,9 +77,12 @@ def _start_hls_proxy(url: str, platform: str, room_url: str = "",
         return None
 
 
-# 线路连续失败时自动「停止 → 重新开始」的次数上限；达到后停在「已停止」，
-# 避免主播真下播/线路彻底不通时无限重启刷日志。
-_AUTO_RESTART_LIMIT = 5
+# 虎牙「两层模型」的两个节奏：
+#   线路层——这条线路还能不能出数据；不能就换下一条（换线 + 探活 + 黑名单）
+#   场层  ——主播还在不在播；每 _ON_AIR_INTERVAL 秒问一次接口，不在播才收尾
+_ON_AIR_INTERVAL = 60.0
+# 线路连续失败时的退避：1 → 2 → 4 → 8 → 15 秒封顶，避免一秒钟刷一次接口
+_LINE_BACKOFF = (1.0, 2.0, 4.0, 8.0, 15.0)
 
 
 class RecordTask:
@@ -106,9 +109,13 @@ class RecordTask:
         self.anchor = ""
         self.title = ""
         self.platform = resolver.detect_platform(url)
-        # 虎牙会在 ffmpeg 自己退出（签名过期/CDN 掐断）时按分片续录。
-        # 虎牙分片续录的连续失败计数：连续几段都拿不到数据时要退避，别把 CDN 当刷量
-        self._huya_streak = 0
+        # 虎牙「两层模型」（方案 C）：
+        #   线路层只关心「这条线能不能出数据」→ 不能就换线，用一个失败次数控制退避；
+        #   场层只关心「主播还在不在播」→ 每 _ON_AIR_INTERVAL 秒问一次接口。
+        # 所以这里只需要两个量：连续失败次数、下次问在播的时刻。
+        self._line_fails = 0
+        self._on_air_at = 0.0
+        self._stalled_chunk = False
         self._no_data = False
         self._no_data_streak = 0
         self._zero_streak = 0
@@ -121,11 +128,8 @@ class RecordTask:
         self.elapsed = 0.0
         # 虎牙一场会被切成多段，已录时长要跨段累计，不能每段归零
         self._elapsed_base = 0.0
-        self._huya_stall_streak = 0
         self._force_probe = False
         self._url_expire_at = 0.0
-        self._end_reason = ""
-        self._auto_restarts = 0
         self._disk_task = None
         self._merging = False
         self._merge_note_prev = ""
@@ -244,7 +248,9 @@ class RecordTask:
         self._base_bytes = 0
         self._no_data = False
         self._no_data_streak = 0
-        self._huya_streak = 0
+        self._line_fails = 0
+        self._on_air_at = 0.0
+        self._stalled_chunk = False
         self._chunk_index = 0
         self._parts: list[str] = []
         self.size = 0
@@ -261,11 +267,8 @@ class RecordTask:
         self.elapsed = 0.0
         # 虎牙一场会被切成多段，已录时长要跨段累计，不能每段归零
         self._elapsed_base = 0.0
-        self._huya_stall_streak = 0
         self._force_probe = False
         self._url_expire_at = 0.0
-        self._end_reason = ""
-        self._auto_restarts = 0
         self._disk_task = None
         self._merging = False
         self._merge_note_prev = ""
@@ -513,20 +516,11 @@ class RecordTask:
             await self._record_once(info["record_url"], info.get("lines") or [])
             if self._stop.is_set():
                 return
-            if self.platform == "huya" and self._huya_stall_streak >= 2:
-                # 连续两次「8 秒没有写入数据」：线路彻底不可用。
-                # 先落盘已录分片，再自动重新开始录制（用户要求：停止 → 再开始）。
-                if await self._end_session(
-                        self._end_reason or "连续 2 次 8 秒没有写入数据"):
-                    continue
-                return
+            if self.platform == "huya":
+                # 虎牙：两层模型。线路层换线、场层判在播，_run 本身不参与判定。
+                await self._huya_tick()
+                continue
             if self._no_data and self._no_data_streak >= 2:
-                if self.platform == "huya":
-                    # 虎牙：连续两次一个字节都没拉到 = 这条线不通，落盘后自动重启。
-                    # （主播下播/未开播仍走「等待开播」，那是另一码事。）
-                    if await self._end_session("连续 2 次一个字节都没有拉到"):
-                        continue
-                    return
                 # 线路一个字节都没出：不报错、不换线，直接回等待开播等下一轮检测。
                 self._no_data = False
                 self._no_data_streak = 0
@@ -544,54 +538,6 @@ class RecordTask:
                 log("INFO", f"{self.anchor or self.url} 回到等待开播，{interval}s 后重新检测{tail}")
                 await self._wait(interval)
                 continue
-            if self.platform == "huya" and self.size > self._base_bytes:
-                # 虎牙签名几十秒就过期，ffmpeg 每次都会在过期点正常退出（rc 0）。
-                # 只要这一段真的录到了东西，就按分片边界处理：记下已录字节，重新解析
-                # 拿新签名接着录，卡片保持「录制中」；低于阈值则交给下面的失败分支退避。
-                chunk = self.size - self._base_bytes
-                if chunk >= 300 * 1024:
-                    self._huya_streak = 0
-                    self._chunk_index += 1
-                    self._remember_part()
-                    self._base_bytes = self.size
-                    self.status = "recording"
-                    self.error = ""
-                    self.note = ("虎牙签名到期自动续录（分片继续攒，攒够时长再合并）"
-                                 if self._shard_mode else "虎牙签名到期自动续录（每段单独成文件）")
-                    self.push(force=True)
-                    log(
-                        "INFO",
-                        f"{self.anchor or self.url} 签名到期，重新解析地址"
-                        f"（第 {self._chunk_index} 段已录 {chunk / 1048576:.2f} MB，"
-                        f"累计 {self.size_text}）",
-                    )
-                    # 用户要求：签名到期也先确认主播还在播；真下播了就落盘收尾
-                    # （并自动重新开始，见 _end_session）。
-                    on_air = await self._huya_on_air()
-                    if on_air is False:
-                        if await self._end_session("接口显示已下播"):
-                            continue
-                        return
-                    # 换「地址」而不是重签：丢房间信息缓存 + 把线路游标推进一格，
-                    # 下一轮 resolve 会去问接口并换到下一条候选（真正换线）。
-                    self._rotate_route()
-                    await self._wait(1.5)
-                    continue
-                # 这一段什么都没录到（CDN 拒绝/中转失败）：把 0 字节的空壳清掉，
-                # 免得目录里堆一堆 0KB 的 .ts，看着像「录了但没数据」。
-                self._sweep_empty_files()
-                # 已经录到东西、只是这一小段空转：立刻换新签名再试几次，
-                # 别一断就回到 90 秒的等待（用户会觉得「录一半停了」）。
-                self._no_data = False
-                self._no_data_streak = 0
-                self._huya_streak += 1
-                if self._huya_streak <= 3:
-                    log("INFO", f"{self.anchor or self.url} 这一段没读到数据，换下一条线路重试"
-                                f"（{self._huya_streak}/3，下一次解析会先探活）")
-                    self._rotate_route()
-                    self._force_probe = True
-                    await self._wait(2.0)
-                    continue
             # 录制结束（主播下播/断流）：稍等再回到轮询
             await self._stop_danmaku()
             self._remember_part()
@@ -871,26 +817,12 @@ class RecordTask:
                         and (self.size > self._base_bytes or self._chunk_index > 0)
                         and time.time() - attempt_started > 20.0
                         and time.time() - self._last_growth > 8.0):
-                    # 8 秒一个字节都没写：先问一次接口，看主播到底还在不在播。
-                    # 在播 → 这条线路废了，换下一条（推进游标，而不是清游标）；
-                    # 已下播 → 直接结束这一场，不再空转重试。
-                    self._huya_stall_streak += 1
+                    # 这一段算「这条线路失败了」，但判死/换线不在这里做：
+                    # 打个标记交给 _run() 的 _huya_tick()（线路层统一处理）。
+                    self._stalled_chunk = True
                     written = _fmt_size(self.size - self._base_bytes)
-                    on_air = await self._huya_on_air()
-                    if on_air is False:
-                        self._end_reason = "接口显示已下播"
-                        self._huya_stall_streak = 2
-                        log("WARN", f"{anchor} 这 8 秒没有再写入数据（已写入 {written}），"
-                                    f"接口显示已下播，结束本场录制")
-                    elif self._huya_stall_streak >= 2:
-                        self._end_reason = "连续 2 次 8 秒没有写入数据，线路已不可用"
-                        log("WARN", f"{anchor} 连续 {self._huya_stall_streak} 次 8 秒没有写入数据，"
-                                    f"线路已不可用（已写入 {written}）")
-                    else:
-                        state_text = "在播" if on_air else "状态未知"
-                        log("WARN", f"{anchor} 这 8 秒没有再写入数据（已写入 {written}），"
-                                    f"接口显示{state_text}，换下一条线路接着录")
-                        self._rotate_route()
+                    log("WARN", f"{anchor} 这 8 秒没有再写入数据（已写入 {written}），"
+                                f"这条线路不走了")
                     if self._proc:
                         with contextlib.suppress(ProcessLookupError):
                             self._proc.terminate()
@@ -929,14 +861,11 @@ class RecordTask:
                 # 累计进 base 之后必须把起点也挪到「现在」，否则 snapshot 里
                 # base + (now - live_since) 会把同一段时间算两遍（时长瞬间跳高）。
                 self._live_since = time.time()
-                self._huya_stall_streak = 0
                 self._force_probe = False
                 # 这一段拿到数据了：连续无数据计数从头算
                 self._no_data = False
                 self._no_data_streak = 0
                 self._zero_streak = 0
-                # 这一段真的录到东西了：自动重启计数清零，下次失败还能重启
-                self._auto_restarts = 0
             # 只有一条线路，录到了就继续（虎牙走分片续录），没录到就回等待开播。
             healthy = chunk_bytes > 512 * 1024 or (code in (0, None) and self.elapsed >= 20)
             if chunk_bytes <= 0 and not self._stop.is_set():
@@ -955,14 +884,12 @@ class RecordTask:
             await self._stop_danmaku()
         if self._stop.is_set():
             return
-        if (self._no_data and self.platform == "huya" and self.size > 0
-                and self._huya_stall_streak < 2):
-            # 虎牙：本段没有读到数据，但这一场已经录到东西了 —— 第一次只换地址继续，
-            # 连续两次 8 秒没有写入才算这条流真的死了，回等待开播。
-            self._no_data = True
-            self.status = "recording"
-            self.note = "这一段没读到数据，正在换新地址重试"
-        elif self._no_data and self._no_data_streak >= 2:
+        if self.platform == "huya":
+            # 虎牙这一段结束后怎么办，全部交给紧接着执行的 _huya_tick()：
+            # 线路层决定换不换线，场层决定是不是已经下播。这里只把快照推出去。
+            self.push(force=True)
+            return
+        if self._no_data and self._no_data_streak >= 2:
             # 连续两次都没出数据：不报错、不换线，回等待开播等下一轮检测。
             self.status = "waiting"
             self.error = ""
@@ -978,10 +905,6 @@ class RecordTask:
             log("INFO", f"{anchor} 这一段结束（{_fmt_size(self.size)}，分片继续攒，攒够时长再合并）")
         else:
             log("INFO", f"{anchor} 本次录制结束（{_fmt_size(self.size)}，{self.segments or 1} 个文件）")
-        if self.platform == "huya" and self.status != "recording":
-            # 虎牙跨段时弹幕要连着，但这一段真的结束了（回等待 / 报错）就必须停，
-            # 否则没人录制时它还会每 5 分钟重连一次，日志里全是「连接中断 / 连接」。
-            await self._stop_danmaku()
         self.push(force=True)
 
     async def _flush_parts_before_wait(self) -> None:
@@ -1020,76 +943,72 @@ class RecordTask:
         except Exception:  # noqa: BLE001
             return None
 
-    async def _end_session(self, reason: str) -> bool:
-        """线路不可用：先把已录分片合并落盘，然后自动「停止 → 重新开始」。
+    async def _huya_tick(self) -> None:
+        """虎牙「两层模型」：这一段结束之后，只做两件互不干扰的事。
 
-        返回 True 表示已经自动重启（调用方 continue 继续下一轮录制）；
-        返回 False 表示到了重启上限或用户点了停止，本场就此结束（调用方 return）。
+        线路层：这一段没出数据，或出了数据但 8 秒不增长 → 换下一条线路；
+                黑名单与探活由 huya.resolve(probe=True) 负责，这里只推进游标 + 退避。
+        场层：  每 _ON_AIR_INTERVAL 秒问一次接口，接口说不在播才收尾回等待开播。
+
+        没有「自动重启」了：线路问题永远只是换线，只有「主播下播」才是这一场结束。
         """
         label = self.anchor or self.url
-        size_text = self.size_text
-        # 先把这一场收尾：分片落盘、成品进保存目录（失败也不能打断后面的重启）
-        await self._stop_danmaku()
-        try:
-            await self._finish_session(blocking=True, force=True, reason=reason)
-        except Exception as exc:  # noqa: BLE001
-            log("WARN", f"{label} 自动重启前收尾失败（分片已保留）："
-                        f"{type(exc).__name__}: {exc}")
-        self._no_data = False
-        self._no_data_streak = 0
-        self._huya_stall_streak = 0
-        self._huya_streak = 0
-        self._zero_streak = 0
-        self._force_probe = False
-        self._url_expire_at = 0.0
-        self._end_reason = ""
-        if self._stop.is_set() or self._auto_restarts >= _AUTO_RESTART_LIMIT:
-            self.status = "stopped"
-            self.error = ""
-            self.note = (f"{reason}，已自动重启 {self._auto_restarts} 次仍无数据，"
-                         f"本场录制已结束（共 {size_text}）")
-            self.next_check_at = 0.0
-            self.push(force=True)
-            log("WARN", f"{label} {reason}，已自动重启 {self._auto_restarts} 次仍无数据，"
-                        f"本场录制已结束，继续录制请点开始（或设置定时开启）")
-            return False
-        self._auto_restarts += 1
-        self.status = "starting"
-        self.error = ""
-        self.note = f"{reason}，已自动重新开始录制（第 {self._auto_restarts} 次）"
-        self.next_check_at = 0.0
-        self.push(force=True)
-        log("INFO", f"{label} {reason}，已自动重新开始录制"
-                    f"（第 {self._auto_restarts}/{_AUTO_RESTART_LIMIT} 次）")
-        # 新的一场：换新文件名前缀、体积/段数从 0 重新算；已录时长继续累加
-        self._reset_for_new_session()
-        self._rotate_route()
-        await self._wait(3.0)
-        return True
+        chunk = self.size - self._base_bytes
+        failed = chunk <= 0 or self._stalled_chunk
+        self._stalled_chunk = False
 
-    def _reset_for_new_session(self) -> None:
-        """自动重启时把「这一场」的计数清干净，但保留已录时长（卡片不跳回 0）。"""
-        self._session_prefix = ""
-        self._shard_mode = False
-        self._tmp_dir = ""
-        self._part_seq = 0
-        with contextlib.suppress(Exception):
-            self._batch_reset()
-        self._parts = []
-        self._part_meta = []
-        self._chunk_index = 0
-        self._base_bytes = 0
-        self._url_expire_at = 0.0
-        self.size = 0
-        self.size_text = "0 B"
-        self.segments = 0
-        self._first_byte_at = 0.0
-        self._last_growth = time.time()
-        self._attempt_bytes = 0
-        self.current_file = ""
-        self._rate_bytes = 0
-        self._rate_t = 0.0
-        self._rate_smooth = 0.0
+        if chunk > 0:
+            # 这一段确实录到东西：记一段账，卡片保持「录制中」，下一轮重新解析接着录。
+            self._chunk_index += 1
+            self._remember_part()
+            self._base_bytes = self.size
+        if failed:
+            self._line_fails += 1
+            self.status = "recording"
+            self.error = ""
+            self.note = f"这条线路没出数据，正在换下一条（连续第 {self._line_fails} 次）"
+            self.push(force=True)
+            log("WARN", f"{label} 这条线路没出数据（已录 {self.size_text}），"
+                        f"换下一条线路接着录（连续第 {self._line_fails} 次）")
+            self._rotate_route()
+            self._force_probe = True
+            with contextlib.suppress(Exception):
+                self._sweep_empty_files()
+        else:
+            self._line_fails = 0
+            self.status = "recording"
+            self.error = ""
+            self.note = ("虎牙签名到期自动续录（分片继续攒，攒够时长再合并）"
+                         if self._shard_mode else "虎牙签名到期自动续录（每段单独成文件）")
+            self.push(force=True)
+            log("INFO", f"{label} 这一段录到 {_fmt_size(chunk)}（累计 {self.size_text}），"
+                        f"换新签名接着录")
+
+        # 场层：接口说不在播才收尾；这里不等，回到 _run 循环后由「未开播」分支统一等待。
+        if time.time() >= self._on_air_at:
+            self._on_air_at = time.time() + _ON_AIR_INTERVAL
+            on_air = await self._huya_on_air()
+            if on_air is False:
+                await self._stop_danmaku()
+                try:
+                    await self._finish_session(
+                        blocking=True, force=True, reason="接口显示已下播")
+                except Exception as exc:  # noqa: BLE001
+                    log("WARN", f"{label} 回等待开播前收尾失败（分片已保留）："
+                                f"{type(exc).__name__}: {exc}")
+                self.status = "waiting"
+                self.error = ""
+                self.note = f"接口显示已下播，这一场结束（共 {self.size_text}）"
+                self.push(force=True)
+                log("INFO", f"{label} 接口显示已下播，本场结束（{self.size_text}），回到等待开播")
+                return
+
+        # 换线退避：连续失败时不要一秒一次地打接口
+        if failed:
+            delay = _LINE_BACKOFF[min(self._line_fails, len(_LINE_BACKOFF)) - 1]
+            await self._wait(delay)
+        else:
+            await self._wait(1.5)
 
     @staticmethod
     def _discard_empty_files(out_dir: str, prefix: str) -> None:
