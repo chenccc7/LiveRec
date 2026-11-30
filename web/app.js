@@ -1198,7 +1198,7 @@ if (saveBtn) {
     if (splitMode === 'custom') {
       const box = segInputBox();
       const num = box ? $('input', box) : null;
-      splitSeconds = Math.max(60, Math.round(Number(num && num.value)
+      splitSeconds = Math.max(10, Math.round(Number(num && num.value)
         || Number(S.settings.splitSeconds) || 1800));
     }
 
@@ -1337,7 +1337,7 @@ function openSettings() {
             <option value="0" ${st.splitEnabled ? '' : 'selected'}>关闭</option>
           </select></label>
         <label class="fld"><span>单段时长（秒）</span>
-          <input data-st="splitSeconds" type="number" min="60" step="60" value="${st.splitSeconds || 1800}"></label>
+          <input data-st="splitSeconds" type="number" min="10" step="10" value="${st.splitSeconds || 1800}"></label>
 
         ${cookieFields}
       </div>

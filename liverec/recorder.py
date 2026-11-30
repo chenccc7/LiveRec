@@ -85,6 +85,14 @@ def _start_hls_proxy(url: str, platform: str, room_url: str = "",
 #   场层  ——主播还在不在播；只在线路失败（8 秒不动 / 一个字节都没出）时问一次接口，不在播才收尾
 # 线路连续失败时的退避：1 → 2 → 4 → 8 → 15 秒；到了静默线再放慢到 60 秒一次
 _LINE_BACKOFF = (1.0, 2.0, 4.0, 8.0, 15.0)
+_MIN_CHUNK_SECONDS = 8.0
+"""一段至少要录到这么多秒、这么多字节，才算「这条线路可用」。
+
+比它短的多半是上游播放列表只推进了几秒就 EOF（现象是每 2 秒重开一次、
+日志里连刷「开始录制」）。这种段照样算进已录体积，但要当作线路失败，
+交给换线 + 退避，而不是原地高频重开。
+"""
+_MIN_CHUNK_BYTES = 300 * 1024
 # 静默上限：连续失败到这个次数后，退避固定 60 秒、日志从 WARN 降成 INFO，
 # 免得「接口显示在播、实际一直拉不到」时每秒一条日志把日志文件刷爆。
 _LINE_SILENT_AFTER = 12
@@ -120,6 +128,9 @@ class RecordTask:
         #   场层只关心「主播还在不在播」→ 只在线路失败时问一次接口（见 _huya_tick）。
         # 所以要记的就只有：连续失败次数、这一段是不是「卡住」。
         self._line_fails = 0
+        self._attempt_started_at = 0.0
+        self._last_chunk_ok = False
+        self._start_logged = False
         self._stalled_chunk = False
         self._hls_logged = False
         self._no_data = False
@@ -255,6 +266,9 @@ class RecordTask:
         self._no_data = False
         self._no_data_streak = 0
         self._line_fails = 0
+        self._attempt_started_at = 0.0
+        self._last_chunk_ok = False
+        self._start_logged = False
         self._stalled_chunk = False
         self._hls_logged = False
         self._chunk_index = 0
@@ -590,7 +604,7 @@ class RecordTask:
             return False, cfg.split_seconds()
         if mode == "custom":
             secs = int(getattr(self, "split_seconds_override", 0) or 0) or cfg.split_seconds()
-            return True, max(60, min(secs, 12 * 3600))
+            return True, max(10, min(secs, 12 * 3600))
         return cfg.split_enabled(), cfg.split_seconds()
 
     # ---------- 单次录制 ----------
@@ -704,7 +718,12 @@ class RecordTask:
         self._last_error_lines = []
         self.note = ""
         self.push(force=True)
-        log("SUCCESS", f"{anchor} 开始录制（{platform_label} · {self.quality} · {fmt.upper()}）→ {out_dir}")
+        # 只在「本场第一次」或「上一段是有效段」时打这条，避免线路高频失败时
+        # 日志里连刷好几条一模一样的「开始录制」。
+        if not self._start_logged or self._last_chunk_ok:
+            self._start_logged = True
+            log("SUCCESS", f"{anchor} 开始录制（{platform_label} · {self.quality} · "
+                           f"{fmt.upper()}）→ {out_dir}")
 
         healthy = False
         for index, candidate in enumerate(candidates):
@@ -745,6 +764,7 @@ class RecordTask:
 
             self._last_error_lines = []
             attempt_started = time.time()
+            self._attempt_started_at = attempt_started
             self._last_growth = time.time()
             self._first_byte_at = 0.0
             last_beat = time.time()
@@ -962,9 +982,14 @@ class RecordTask:
         """
         label = self.anchor or self.url
         chunk = self.size - self._base_bytes
-        failed = chunk <= 0 or self._stalled_chunk
         stalled = self._stalled_chunk
         self._stalled_chunk = False
+        spent = max(0.0, time.time() - float(getattr(self, "_attempt_started_at", 0.0) or 0.0))
+        # 只有「录够时长 + 够体积 + 没卡住」才算这条线路可用；几秒钟就 EOF 的
+        # 短段按失败处理，否则会 2 秒一轮无限重开。
+        healthy = (chunk >= _MIN_CHUNK_BYTES and spent >= _MIN_CHUNK_SECONDS and not stalled)
+        failed = not healthy
+        self._last_chunk_ok = healthy
 
         if chunk > 0:
             # 这一段确实录到东西：记一段账，卡片保持「录制中」，下一轮重新解析接着录。
@@ -985,7 +1010,13 @@ class RecordTask:
                 log("INFO", f"{label} 线路仍不通（连续第 {self._line_fails} 次，已录 "
                             f"{self.size_text}），已放慢到 60 秒重试一次")
             else:
-                why = "这一段 8 秒没有再写入" if stalled else "这一段一个字节都没拉到"
+                if stalled:
+                    why = "这一段 8 秒没有再写入"
+                elif chunk <= 0:
+                    why = "这一段一个字节都没拉到"
+                else:
+                    why = (f"这一段只录到 {spent:.1f} 秒（{_fmt_size(chunk)}），"
+                           f"上游列表提前结束")
                 log("WARN", f"{label} {why}（已录 {self.size_text}），"
                             f"换下一条线路接着录（连续第 {self._line_fails} 次）")
             self._rotate_route()
