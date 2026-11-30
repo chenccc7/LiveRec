@@ -178,6 +178,20 @@ def merge_parts(parts: list[str], out: str,
             return True, note
         log("WARN", f"直接拼接失败（{detail}），改走逐段重封装")
 
+    # 虎牙的临时分片都是 TS（同一个 ffmpeg 切出来的，编码参数完全一致），
+    # TS 之间同样可以按字节直接拼——不需要逐段重封装。这一步把「872 个分片
+    # 合并」从 6 分钟压到几秒，也是合并期间界面卡住的根因。
+    ts_parts = [p for p in parts if p.lower().endswith(".ts")]
+    if len(ts_parts) == len(parts):
+        ok, detail = _concat(parts, out, "mpegts", inpoints)
+        got = probe_duration(out) if ok else 0.0
+        if ok and (not expected or got >= expected * 0.6):
+            note = f"{got:.1f} 秒"
+            if expected and got < expected * 0.9:
+                note += f"（分段合计 {expected:.1f} 秒，残缺部分已跳过）"
+            return True, note
+        log("WARN", f"TS 直接拼接失败（{detail}），改走逐段重封装")
+
     tmp_root = os.path.dirname(os.path.abspath(parts[0]))
     os.makedirs(tmp_root, exist_ok=True)
     tmp_dir = tempfile.mkdtemp(prefix="m-", dir=tmp_root)

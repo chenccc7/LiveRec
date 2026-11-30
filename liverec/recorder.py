@@ -77,6 +77,11 @@ def _start_hls_proxy(url: str, platform: str, room_url: str = "",
         return None
 
 
+# 线路连续失败时自动「停止 → 重新开始」的次数上限；达到后停在「已停止」，
+# 避免主播真下播/线路彻底不通时无限重启刷日志。
+_AUTO_RESTART_LIMIT = 5
+
+
 class RecordTask:
     """一个直播间的完整状态与录制循环。"""
 
@@ -119,6 +124,8 @@ class RecordTask:
         self._huya_stall_streak = 0
         self._force_probe = False
         self._end_reason = ""
+        self._auto_restarts = 0
+        self._disk_task = None
         self._merging = False
         self._merge_note_prev = ""
         self._disk_at = 0.0
@@ -256,6 +263,8 @@ class RecordTask:
         self._huya_stall_streak = 0
         self._force_probe = False
         self._end_reason = ""
+        self._auto_restarts = 0
+        self._disk_task = None
         self._merging = False
         self._merge_note_prev = ""
         self._disk_at = 0.0
@@ -313,7 +322,7 @@ class RecordTask:
     async def _finalize_queued(self) -> None:
         """后台把这次直播的分段拼起来（不阻塞「停止」按钮）。"""
         try:
-            await self._finish_session(blocking=True)
+            await self._finish_session(blocking=True, reason="停止录制")
             self.note = "已停止，分片合并完成"
         except asyncio.CancelledError:
             raise
@@ -496,15 +505,18 @@ class RecordTask:
             if self._stop.is_set():
                 return
             if self.platform == "huya" and self._huya_stall_streak >= 2:
-                # 连续两次「8 秒没有写入数据」：这一场的线路彻底不可用了。
-                # 按用户要求不再回等待开播，直接把这一场收尾成「已停止」。
-                await self._end_session(self._end_reason or "连续 2 次 8 秒没有写入数据")
+                # 连续两次「8 秒没有写入数据」：线路彻底不可用。
+                # 先落盘已录分片，再自动重新开始录制（用户要求：停止 → 再开始）。
+                if await self._end_session(
+                        self._end_reason or "连续 2 次 8 秒没有写入数据"):
+                    continue
                 return
             if self._no_data and self._no_data_streak >= 2:
                 if self.platform == "huya":
-                    # 虎牙：连续两次一个字节都没拉到，这条线就是不通，结束本场。
+                    # 虎牙：连续两次一个字节都没拉到 = 这条线不通，落盘后自动重启。
                     # （主播下播/未开播仍走「等待开播」，那是另一码事。）
-                    await self._end_session("连续 2 次一个字节都没有拉到")
+                    if await self._end_session("连续 2 次一个字节都没有拉到"):
+                        continue
                     return
                 # 线路一个字节都没出：不报错、不换线，直接回等待开播等下一轮检测。
                 self._no_data = False
@@ -544,6 +556,13 @@ class RecordTask:
                         f"（第 {self._chunk_index} 段已录 {chunk / 1048576:.2f} MB，"
                         f"累计 {self.size_text}）",
                     )
+                    # 用户要求：签名到期也先确认主播还在播；真下播了就落盘收尾
+                    # （并自动重新开始，见 _end_session）。
+                    on_air = await self._huya_on_air()
+                    if on_air is False:
+                        if await self._end_session("接口显示已下播"):
+                            continue
+                        return
                     # 换「地址」而不是重签：丢房间信息缓存 + 把线路游标推进一格，
                     # 下一轮 resolve 会去问接口并换到下一条候选（真正换线）。
                     self._rotate_route()
@@ -567,7 +586,7 @@ class RecordTask:
             # 录制结束（主播下播/断流）：稍等再回到轮询
             await self._stop_danmaku()
             self._remember_part()
-            await self._finish_session()
+            await self._finish_session(reason="主播下播或断流")
             log(
                 "INFO",
                 f"{self.anchor or self.url} 本段录制结束（{self.size_text}），"
@@ -804,8 +823,12 @@ class RecordTask:
                     # 前两次用 WARN 提醒用户；再往后就是「接口说在播、实际拉不到数据」，
                     # 属于会自己恢复的情况，降成 INFO，别让日志一直亮黄灯。
                     if self._zero_streak <= 2:
+                        if self.platform == "huya":
+                            zero_tail = "（连续 2 次就落盘并自动重启录制）"
+                        else:
+                            zero_tail = "（连续 2 次就回到等待开播）"
                         log("WARN", f"{anchor} {int(first_wait)} 秒没有收到任何数据"
-                                    f"（第 {self._no_data_streak} 次，连续 2 次才回到等待开播）")
+                                    f"（第 {self._no_data_streak} 次）{zero_tail}")
                     else:
                         log("INFO", f"{anchor} 仍然拉不到数据（连续第 {self._zero_streak} 次），"
                                     f"检测间隔已放慢")
@@ -896,6 +919,8 @@ class RecordTask:
                 self._no_data = False
                 self._no_data_streak = 0
                 self._zero_streak = 0
+                # 这一段真的录到东西了：自动重启计数清零，下次失败还能重启
+                self._auto_restarts = 0
             # 只有一条线路，录到了就继续（虎牙走分片续录），没录到就回等待开播。
             healthy = chunk_bytes > 512 * 1024 or (code in (0, None) and self.elapsed >= 20)
             if chunk_bytes <= 0 and not self._stop.is_set():
@@ -979,27 +1004,74 @@ class RecordTask:
         except Exception:  # noqa: BLE001
             return None
 
-    async def _end_session(self, reason: str) -> None:
-        """线路彻底不可用：把已录分片合并落盘，本场直接收尾成「已停止」。
+    async def _end_session(self, reason: str) -> bool:
+        """线路不可用：先把已录分片合并落盘，然后自动「停止 → 重新开始」。
 
-        和用户点「停止」的区别只在于 note/日志文案；两者都会合并、都会停弹幕，
-        之后想继续录要重新点开始（或靠定时开启）。
+        返回 True 表示已经自动重启（调用方 continue 继续下一轮录制）；
+        返回 False 表示到了重启上限或用户点了停止，本场就此结束（调用方 return）。
         """
+        label = self.anchor or self.url
+        size_text = self.size_text
+        # 先把这一场收尾：分片落盘、成品进保存目录（失败也不能打断后面的重启）
+        await self._stop_danmaku()
+        try:
+            await self._finish_session(blocking=True, force=True, reason=reason)
+        except Exception as exc:  # noqa: BLE001
+            log("WARN", f"{label} 自动重启前收尾失败（分片已保留）："
+                        f"{type(exc).__name__}: {exc}")
         self._no_data = False
         self._no_data_streak = 0
         self._huya_stall_streak = 0
         self._huya_streak = 0
         self._zero_streak = 0
         self._force_probe = False
-        await self._stop_danmaku()
-        await self._finish_session(blocking=True, force=True)
-        self.status = "stopped"
+        self._end_reason = ""
+        if self._stop.is_set() or self._auto_restarts >= _AUTO_RESTART_LIMIT:
+            self.status = "stopped"
+            self.error = ""
+            self.note = (f"{reason}，已自动重启 {self._auto_restarts} 次仍无数据，"
+                         f"本场录制已结束（共 {size_text}）")
+            self.next_check_at = 0.0
+            self.push(force=True)
+            log("WARN", f"{label} {reason}，已自动重启 {self._auto_restarts} 次仍无数据，"
+                        f"本场录制已结束，继续录制请点开始（或设置定时开启）")
+            return False
+        self._auto_restarts += 1
+        self.status = "starting"
         self.error = ""
-        self.note = f"{reason}，本场录制已结束（共 {self.size_text}）"
+        self.note = f"{reason}，已自动重新开始录制（第 {self._auto_restarts} 次）"
         self.next_check_at = 0.0
         self.push(force=True)
-        log("WARN", f"{self.anchor or self.url} {reason}，本场录制已结束，"
-                    f"继续录制请点开始（或设置定时开启）")
+        log("INFO", f"{label} {reason}，已自动重新开始录制"
+                    f"（第 {self._auto_restarts}/{_AUTO_RESTART_LIMIT} 次）")
+        # 新的一场：换新文件名前缀、体积/段数从 0 重新算；已录时长继续累加
+        self._reset_for_new_session()
+        self._rotate_route()
+        await self._wait(3.0)
+        return True
+
+    def _reset_for_new_session(self) -> None:
+        """自动重启时把「这一场」的计数清干净，但保留已录时长（卡片不跳回 0）。"""
+        self._session_prefix = ""
+        self._shard_mode = False
+        self._tmp_dir = ""
+        self._part_seq = 0
+        with contextlib.suppress(Exception):
+            self._batch_reset()
+        self._parts = []
+        self._part_meta = []
+        self._chunk_index = 0
+        self._base_bytes = 0
+        self.size = 0
+        self.size_text = "0 B"
+        self.segments = 0
+        self._first_byte_at = 0.0
+        self._last_growth = time.time()
+        self._attempt_bytes = 0
+        self.current_file = ""
+        self._rate_bytes = 0
+        self._rate_t = 0.0
+        self._rate_smooth = 0.0
 
     @staticmethod
     def _discard_empty_files(out_dir: str, prefix: str) -> None:
@@ -1157,15 +1229,16 @@ class RecordTask:
         pending = 1 if getattr(self, "_batch_rows", None) else 0
         self.segments = max(self._part_seq + pending, 1 if self.is_running() else 0)
 
-    async def _flush_ready_shards(self) -> None:
+    async def _flush_ready_shards(self, reason: str = "") -> None:
         if not self._shard_mode:
             return
         try:
-            await asyncio.to_thread(self._flush_ready_shards_sync, False)
+            await asyncio.to_thread(self._flush_ready_shards_sync, False, reason)
         except Exception as exc:  # noqa: BLE001
             log("WARN", f"{self.anchor or self.url} 合并分片失败：{type(exc).__name__}: {exc}")
 
-    def _flush_ready_shards_sync(self, force: bool = False) -> None:
+    def _flush_ready_shards_sync(self, force: bool = False,
+                                 reason: str = "") -> None:
         """把临时目录里「已经写完」的分片合并成一个成品文件，挪到保存目录。
 
         force=False：只处理除最后一片（可能还在写）之外的分片，且攒够分段时长才合并；
@@ -1179,7 +1252,7 @@ class RecordTask:
         # 几秒钟写不动；这期间先别让「8 秒没有写入数据」的看门狗误判。
         self._flushing = True
         try:
-            self._flush_ready_shards_locked(force=force)
+            self._flush_ready_shards_locked(force=force, reason=reason)
         finally:
             self._flushing = False
             # 合并/删分片会改动磁盘上的文件，刚结束时体积可能和一条记录前一样；
@@ -1189,7 +1262,8 @@ class RecordTask:
             if lock is not None:
                 lock.release()
 
-    def _flush_ready_shards_locked(self, force: bool = False) -> None:
+    def _flush_ready_shards_locked(self, force: bool = False,
+                                   reason: str = "") -> None:
         """攒分片 → 实时写清单 → 攒够单段时长就合并成 partNNN 并换一份新清单。
 
         force=False：最后一片（ffmpeg 正在写）不动，刚切出来不到 1.5 秒的也不动；
@@ -1242,10 +1316,12 @@ class RecordTask:
             name = f"{prefix}_part{self._part_seq:03d}"
             staged = os.path.join(tmp_dir, name + ".ts")
             batch_mb = sum(int(r[1] or 0) for r in rows) / (1024 * 1024)
-            # 先告诉用户「开始合并」（之前只在成功之后才打一行，中间那几分钟像卡死），
-            # 同时把弹幕切到下一段：分片已经录完了，后面进来的弹幕属于下一个成品。
-            log("INFO", f"{self.anchor or self.url} 开始合并 {len(group)} 个分片"
-                        f"（共 {batch_mb:.1f} MB，约 {total:.1f} 秒）→ {name}.ts，录制继续")
+            # 先告诉用户「开始合并」，并且写清**为什么**合并：达到分段时长的正常
+            # 切段，还是停止/收尾导致的合并 —— 两者必须能在日志里分开看。
+            why = reason or ("录制结束，收尾合并" if force else "达到分段时长")
+            merge_tail = "" if force else "，录制继续"
+            log("INFO", f"{self.anchor or self.url} {why}，开始合并 {len(group)} 个分片"
+                        f"（共 {batch_mb:.1f} MB，约 {total:.1f} 秒）→ {name}.ts{merge_tail}")
             self._merging = True
             self._merge_note_prev = self.note
             self.note = (f"正在合并 {len(group)} 个分片（{batch_mb:.1f} MB / 约 {total:.0f} 秒），"
@@ -1324,7 +1400,8 @@ class RecordTask:
             return ""
 
 
-    def _finalize_shards(self, blocking: bool = False) -> None:
+    def _finalize_shards(self, blocking: bool = False,
+                         reason: str = "录制结束") -> None:
         """这一场结束：把临时目录里剩下的分片全部并成最后一个成品文件。"""
         prefix = self._session_prefix or self._files_prefix
         out_dir = self.out_dir
@@ -1335,7 +1412,7 @@ class RecordTask:
 
         def work() -> None:
             try:
-                self._flush_ready_shards_sync(force=True)
+                self._flush_ready_shards_sync(force=True, reason=reason)
             except Exception as exc:  # noqa: BLE001
                 log("WARN", f"{self.anchor or self.url} 收尾合并失败（分片已保留）："
                             f"{type(exc).__name__}: {exc}")
@@ -1408,7 +1485,8 @@ class RecordTask:
         # 而且分段一多就刷屏，所以不再写日志。
 
     async def _finish_session(self, blocking: bool = False,
-                             force: bool = False) -> None:
+                             force: bool = False,
+                             reason: str = "") -> None:
         """这场直播结束时，把虎牙的分段拼成一个完整文件。
 
         只有虎牙会「分段续录」，其它平台保持老行为：一个房间一个文件，
@@ -1426,7 +1504,10 @@ class RecordTask:
             return
         if self._shard_mode:
             # 分片模式：每片本来就是成品视频，收尾只做（可选）转封装，不拼接。
-            self._finalize_shards(blocking=blocking)
+            self._finalize_shards(
+                blocking=blocking,
+                reason=reason or ("停止录制" if self._stop.is_set() else "录制结束"),
+            )
             return
         parts = [p for p in self._parts if os.path.isfile(p)]
         metas = [m for m in getattr(self, "_part_meta", [])
@@ -1713,8 +1794,9 @@ class RecordTask:
             if val and val.upper() != "N/A":
                 self.bitrate = val.replace("bits/s", "bps")
         elif key == "progress":
-            self._refresh_disk()
-            self._update_bitrate()
+            # 磁盘统计要 listdir + 逐文件 stat（分片上干时很慢）。它原来跑在事件
+            # 循环上，合并 872 个分片时界面整整 6 分钟不动；现在一律丢线程里算。
+            self._kick_disk_refresh()
             if not self.bitrate and self.elapsed > 1 and self.size:
                 kbps = self.size * 8 / self.elapsed / 1000
                 self.bitrate = f"{kbps / 1000:.1f} Mbps" if kbps >= 1000 else f"{kbps:.0f} Kbps"
@@ -1753,6 +1835,27 @@ class RecordTask:
             self.bitrate = f"{shown / 1_000_000:.1f} Mbps"
         else:
             self.bitrate = f"{shown / 1000:.0f} Kbps"
+
+    def _kick_disk_refresh(self) -> None:
+        """把一次磁盘统计丢到线程里跑；上一次还没结束就不重复排队。"""
+        task = getattr(self, "_disk_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            self._disk_task = asyncio.create_task(
+                asyncio.to_thread(self._disk_refresh_worker)
+            )
+        except RuntimeError:
+            # 没有事件循环（同步上下文/单测）时直接算
+            self._refresh_disk()
+            self._update_bitrate()
+
+    def _disk_refresh_worker(self) -> None:
+        try:
+            self._refresh_disk()
+            self._update_bitrate()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _refresh_disk(self) -> None:
         """以磁盘实际文件为准修正大小/分区数（比 ffmpeg 自报更可靠）。"""
