@@ -123,6 +123,7 @@ class RecordTask:
         self._elapsed_base = 0.0
         self._huya_stall_streak = 0
         self._force_probe = False
+        self._url_expire_at = 0.0
         self._end_reason = ""
         self._auto_restarts = 0
         self._disk_task = None
@@ -262,6 +263,7 @@ class RecordTask:
         self._elapsed_base = 0.0
         self._huya_stall_streak = 0
         self._force_probe = False
+        self._url_expire_at = 0.0
         self._end_reason = ""
         self._auto_restarts = 0
         self._disk_task = None
@@ -419,12 +421,19 @@ class RecordTask:
                         self.quality,
                         cookie=cfg.cookie(self.platform),
                         proxy="",
-                        # 虎牙平时不探活（省时间、少烧签名）；一旦刚出现过零字节，
-                        # 就强制探活一轮，把已经死掉的线路在选路阶段筛掉。
-                        probe=self.platform != "huya" or self._force_probe,
+                        # 虎牙必须探活：它的 403 是按线路来的（同一房间 TX 挂了 HS 还活着），
+                        # 直接把死线路交给 ffmpeg 就变成一次 5XX 失败。
+                        probe=True,
                     ),
                     timeout=75,
                 )
+                # 虎牙：拿到地址的同时它会给出「什么时候该换签」（签发后 ~100 秒）。
+                # 记录下来，让 _record_once 在过期前主动收尾，而不是等 CDN 掐断。
+                if self.platform == "huya":
+                    try:
+                        self._url_expire_at = float(info.get("expire_at") or 0.0)
+                    except (TypeError, ValueError):
+                        self._url_expire_at = 0.0
             except asyncio.TimeoutError:
                 self._to_error("解析超时（75 秒没有结果），稍后重试")
                 await self._wait(self.cfg.check_interval())
@@ -647,6 +656,13 @@ class RecordTask:
         shard_mode = self.platform == "huya" and split
         self._shard_mode = shard_mode
         self._chunk_max = 0.0
+        if self.platform == "huya":
+            # 虎牙的签名大约 100 秒就该换了：提前 10 秒收尾这一段，主动换签续录。
+            # 如果拿不到 expire_at（老地址/续签出来的），就退回「不主动切」。
+            expire_at = float(getattr(self, "_url_expire_at", 0.0) or 0.0)
+            if expire_at > 0:
+                planned = expire_at - time.time() - 10.0
+                self._chunk_max = max(20.0, min(planned, 150.0))
         shard_seconds = 4 if shard_mode else split_time
         anchor = safe_name(self.anchor, self.platform)
         root = cfg.save_root()
@@ -1025,6 +1041,7 @@ class RecordTask:
         self._huya_streak = 0
         self._zero_streak = 0
         self._force_probe = False
+        self._url_expire_at = 0.0
         self._end_reason = ""
         if self._stop.is_set() or self._auto_restarts >= _AUTO_RESTART_LIMIT:
             self.status = "stopped"
@@ -1062,6 +1079,7 @@ class RecordTask:
         self._part_meta = []
         self._chunk_index = 0
         self._base_bytes = 0
+        self._url_expire_at = 0.0
         self.size = 0
         self.size_text = "0 B"
         self.segments = 0
@@ -1425,8 +1443,13 @@ class RecordTask:
                 os.rmdir(tmp_dir)
             except OSError:
                 pass
-            log("SUCCESS", f"{self.anchor or self.url} 分段录制结束，共 {self._part_seq} 个文件"
-                           f"（每个约 {int(self._split_time or self.cfg.split_seconds())} 秒）→ {out_dir}")
+            if self._part_seq:
+                log("SUCCESS", f"{self.anchor or self.url} 分段录制结束，共 {self._part_seq} 个文件"
+                               f"（每个约 {int(self._split_time or self.cfg.split_seconds())} 秒）→ {out_dir}")
+            elif self.size > 0:
+                # 有数据但还没攒够一段就又断了：留着临时分片，下段接着攒，不当成「结束」。
+                log("INFO", f"{self.anchor or self.url} 这一段没攒够时长，分片留到下一段一起合并")
+            # 一个字节都没有的尝试不打日志（之前每次空尝试都会刷一条「共 0 个文件」的噪音）。
 
         if blocking:
             work()

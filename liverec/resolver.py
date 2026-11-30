@@ -1064,6 +1064,12 @@ def _blocking_resolve(
         "lines": info.get("lines") or [],
         "quality_note": info.get("quality_note") or "",
         "quality_actual": info.get("quality_actual") or "",
+        # 虎牙：这条地址的签名租约（录制端据此提前换签，不用等 CDN 掐断）
+        "issued_at": info.get("issued_at"),
+        "refresh_at": info.get("refresh_at"),
+        "expire_at": info.get("expire_at"),
+        "format": info.get("format") or "",
+        "cdn": info.get("cdn") or "",
     }
 
 
