@@ -632,18 +632,6 @@ def _huya_module():
     return huya
 
 
-def drop_cache(url: str) -> None:
-    """丢掉这个房间的接口缓存（连同 CDN 偏好），下次 resolve 会重新问接口拿新地址。
-
-    虎牙的地址是一次性的：断流后要「换地址」而不是拿旧地址重算签名，
-    所以每次续段前都清一次缓存。
-    """
-    try:
-        _huya_module().drop_cache(url)
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def refresh_route(url: str) -> None:
     """只丢房间信息缓存、保留线路游标（虎牙换线时用）。"""
     try:
@@ -662,23 +650,6 @@ def rotate_route(url: str) -> None:
 
 def _resolve_huya(url: str, quality_code: str, cookie: str, proxy: str) -> dict[str, Any]:
     return _huya_module().resolve(url, quality_code, cookie, proxy)
-
-
-def _huya_qualities(data: dict[str, Any],
-                    page_rates: list[tuple[str, int, int]] | None = None) -> list[dict[str, Any]]:
-    return _huya_module().qualities_from_data(data, page_rates)
-
-
-def _huya_target_bitrate(quality: str) -> int:
-    return _huya_module().target_bitrate(quality)
-
-
-def _huya_resign(url: str, to_flv: bool = False) -> str | None:
-    return _huya_module().resign(url, to_flv)
-
-
-def _huya_fresh_line(room_url: str, target_url: str, cookie: str = "", proxy: str = "") -> str:
-    return _huya_module().fresh_line(room_url, target_url, cookie, proxy)
 
 
 def drop_cache(url: str) -> None:
@@ -1070,6 +1041,8 @@ def _blocking_resolve(
         "expire_at": info.get("expire_at"),
         "format": info.get("format") or "",
         "cdn": info.get("cdn") or "",
+        # 虎牙：这条线路的身份，录制端失败时用它把线拉黑
+        "line_key": info.get("line_key") or "",
     }
 
 

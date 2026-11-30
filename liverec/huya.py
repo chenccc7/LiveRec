@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import base64
 import hashlib
 import json
@@ -47,7 +48,6 @@ TRANSPORT_INVALID = 125.0
 WS_TIME_TOLERANCE = 300.0
 
 # 兼容旧调用方：录制端曾经按这个粒度切段
-CHUNK_SECONDS = TRANSPORT_REFRESH
 
 MP_BASE_URL = "https://mp.huya.com/cache.php"
 COOKIE_VERIFY_URL = "https://udblgn.huya.com/web/cookie/verify"
@@ -76,6 +76,12 @@ _SIGN_CACHE: dict[str, dict[str, Any]] = {}
 # 虎牙的 403 是按线路来的：同一个房间 TX 的 HLS 可能 403，而 HS24 的 HLS 是好的。
 _BAD: dict[str, float] = {}
 BAD_TTL = 300.0
+PROBE_LIMIT = 2
+"""一次解析最多试播几条候选。
+
+虎牙的 403 是按线路来的，但探活本身也是请求；只试前两条既能把死线挡在
+外面，又不会在一分钟内打到好几个 CDN 域名上（风控更喜欢「少量、稳定」）。
+"""
 
 
 # --------------------------------------------------------------------------- 工具
@@ -469,14 +475,6 @@ def _lease(url: str) -> dict[str, float]:
     return result
 
 
-def lease_of(url: str) -> dict[str, float]:
-    """给录制端用：这条地址还能撑到什么时候（epoch 秒）。"""
-    return _lease(url)
-
-
-# --------------------------------------------------------------------------- 线路
-
-
 def _candidates(data: dict[str, Any], wanted: str, cookie: str = "") -> list[dict[str, Any]]:
     """一条线路一条记录：CDN × {hls, flv} × 码率，按 iWebPriorityRate 排序（HLS 优先）。"""
     infos = (data.get("stream") or {}).get("baseSteamInfoList") or []
@@ -550,28 +548,86 @@ def _mark_bad(key: str, seconds: float = BAD_TTL) -> None:
     _BAD[key] = time.time() + seconds
 
 
+def mark_bad_key(key: str, seconds: float = BAD_TTL) -> None:
+    """让录制端把「刚确认拉不动的这条线」拉黑几分钟。
+
+    运行期的证据（只录到 1~2 秒、或一个字节都没拉到）比探活更可信：探活只看
+    一眼分片头，而这里是 ffmpeg 真的跑过一遍。
+    """
+    if key:
+        _mark_bad(key, seconds)
+
+
 def _is_bad(key: str) -> bool:
     until = _BAD.get(key, 0.0)
     return until > time.time()
 
 
+def _pick_segment(text: str, base: str) -> str:
+    """从播放列表里挑一个真正能代表这条线的分片。
+
+    - 主列表（EXT-X-STREAM-INF）先跟一层到子列表；
+    - 子列表取最后一个分片（`-live_start_index -1` 起播的就是它）；
+    - 带 EXT-X-ENDLIST 说明这条线已经结束，直接判死。
+    """
+    from urllib.parse import urljoin  # noqa: PLC0415
+
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    for i, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF"):
+            for nxt in lines[i + 1:]:
+                if not nxt.startswith("#"):
+                    return urljoin(base, nxt)
+    if "#EXT-X-ENDLIST" in text:
+        return ""
+    segs = [urljoin(base, ln) for ln in lines if not ln.startswith("#")]
+    return segs[-1] if segs else ""
+
+
 def _alive(url: str, cookie: str = "", proxy: str = "", timeout: float = 6.0) -> bool:
-    """轻量探活：能读到一点数据就算活（别读太多，签名地址一次有效）。"""
+    """探活：列表 200 之外，还要真读到一个分片的头几 KB。
+
+    只请求播放列表是不够的——「列表 200、分片 403」和「列表只给一片就停」的
+    线路都会通过状态码检查，然后 ffmpeg 起播 1~2 秒就断（日志里就是
+    「这一段只录到 1.8 秒（866 KB），上游列表提前结束」）。
+    """
     import requests  # noqa: PLC0415
 
     headers = {"user-agent": _ANDROID_UA, "referer": HY_BASE}
     if cookie:
         headers["cookie"] = cookie
+    s = requests.Session()
+    s.proxies = _proxies(proxy)
     try:
-        with requests.get(url, headers=headers, proxies=_proxies(proxy), timeout=timeout,
-                          stream=True) as resp:
-            if resp.status_code >= 400:
+        resp = s.get(url, headers=headers, timeout=timeout)
+        if resp.status_code >= 400 or not resp.text:
+            return False
+        seg = _pick_segment(resp.text, url)
+        if not seg:
+            return False
+        # 主列表跟出来的子列表再拿一次分片
+        if seg.lower().split("?")[0].endswith(".m3u8"):
+            sub = s.get(seg, headers=headers, timeout=timeout)
+            if sub.status_code >= 400 or not sub.text:
                 return False
-            for _ in resp.iter_content(1024):
-                return True
+            seg = _pick_segment(sub.text, seg)
+            if not seg:
+                return False
+        probe_headers = dict(headers)
+        probe_headers["range"] = "bytes=0-65535"
+        with s.get(seg, headers=probe_headers, timeout=timeout, stream=True) as head:
+            if head.status_code not in (200, 206):
+                return False
+            for chunk in head.iter_content(4096):
+                return bool(chunk)
+        return False
     except Exception:  # noqa: BLE001
         return False
-    return False
+    finally:
+        with contextlib.suppress(Exception):
+            s.close()
 
 
 # --------------------------------------------------------------------------- 对外接口
@@ -610,7 +666,7 @@ def resolve(url: str, quality_code: str = "OD", cookie: str = "", proxy: str = "
     pool = healthy or ordered
     chosen = pool[0]
     if probe:
-        for candidate in pool[:6]:
+        for candidate in pool[:PROBE_LIMIT]:
             if _alive(candidate["url"], cookie, proxy):
                 chosen = candidate
                 break
@@ -620,6 +676,7 @@ def resolve(url: str, quality_code: str = "OD", cookie: str = "", proxy: str = "
             _mark_bad(_line_key(room, chosen))
     _PREFERRED[room] = cursor + 1
 
+    result_line_key = _line_key(room, chosen)
     _SIGN_CACHE[chosen["url"]] = {
         "anti": chosen.get("anti") or "",
         "stream_name": chosen["stream_name"],
@@ -660,6 +717,8 @@ def resolve(url: str, quality_code: str = "OD", cookie: str = "", proxy: str = "
         "issued_at": lease["issued_at"],
         "refresh_at": lease["refresh_at"],
         "expire_at": lease["expire_at"],
+        # 录制端「这一段拉不动」时用这个 key 把这条线拉黑几分钟
+        "line_key": result_line_key,
     })
     return result
 
@@ -688,37 +747,6 @@ def qualities(url: str, cookie: str = "", proxy: str = "") -> dict[str, Any]:
         "note": note,
         "error": "" if items else note,
     }
-
-
-def qualities_from_data(data: dict[str, Any], page_rates: Any = None) -> dict[str, Any]:
-    """兼容 resolver 的 `_huya_qualities(data, page_rates)` 旧签名。"""
-    info = profile(data)
-    items = []
-    for index, row in enumerate(_quality_rows(data)):
-        name = str(row.get("name") or "")
-        label = f"原画（{name}）" if index == 0 and "原画" not in name else name
-        items.append(_quality_item(label, label, str(int(row.get("bitrate") or 0)),
-                                   default=index == 0))
-    return {"anchor": info["anchor"], "title": info["title"], "isLive": is_live(data),
-            "qualities": items}
-
-
-def next_stream(url: str, quality_code: str = "OD", cookie: str = "", proxy: str = "") -> str | None:
-    try:
-        info = resolve(url, quality_code, cookie, proxy)
-    except ResolveError:
-        return None
-    return info.get("record_url") or None
-
-
-def drop_cache(url: str) -> None:
-    """清房间信息缓存**和**线路游标（下次从第一条线路开始）。"""
-    room = _room_of(url)
-    if not room:
-        return
-    for key in [k for k in list(_MP_CACHE) if k.split("|", 1)[0] in (room, room.lower())]:
-        _MP_CACHE.pop(key, None)
-    _PREFERRED.pop(room, None)
 
 
 def refresh(url: str) -> None:
@@ -792,30 +820,6 @@ def _uid_from_url(url: str) -> int:
     except (TypeError, ValueError):
         return 0
     return raw if is_wap else _unrotate_uid(raw)
-
-
-def fresh_line(room_url: str, target_url: str, cookie: str = "", proxy: str = "") -> str:
-    """HLS 中转要新地址时用：重新问房间接口拿一条新签的（同 CDN 同档位优先）。"""
-    try:
-        info = resolve(room_url, "原画", cookie, proxy, probe=False)
-    except ResolveError:
-        return ""
-    fresh = info.get("record_url") or ""
-    if not fresh:
-        return ""
-    target = urlsplit(target_url)
-    wanted = dict(parse_qsl(target.query)).get("ratio", "")
-    for candidate in [fresh] + list(info.get("lines") or []):
-        parts = urlsplit(candidate)
-        if parts.netloc != target.netloc:
-            continue
-        if wanted and dict(parse_qsl(parts.query)).get("ratio", "") not in ("", wanted):
-            continue
-        return candidate
-    return fresh
-
-
-# --------------------------------------------------------------------------- Cookie 校验
 
 
 def cookie_state(cookie: str, proxy: str = "") -> tuple[bool | None, str]:

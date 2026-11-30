@@ -128,6 +128,7 @@ class RecordTask:
         #   场层只关心「主播还在不在播」→ 只在线路失败时问一次接口（见 _huya_tick）。
         # 所以要记的就只有：连续失败次数、这一段是不是「卡住」。
         self._line_fails = 0
+        self._line_key = ""
         self._attempt_started_at = 0.0
         self._last_chunk_ok = False
         self._start_logged = False
@@ -266,6 +267,7 @@ class RecordTask:
         self._no_data = False
         self._no_data_streak = 0
         self._line_fails = 0
+        self._line_key = ""
         self._attempt_started_at = 0.0
         self._last_chunk_ok = False
         self._start_logged = False
@@ -457,6 +459,7 @@ class RecordTask:
                         self._url_expire_at = float(info.get("expire_at") or 0.0)
                     except (TypeError, ValueError):
                         self._url_expire_at = 0.0
+                    self._line_key = str(info.get("line_key") or "")
             except asyncio.TimeoutError:
                 self._to_error("解析超时（75 秒没有结果），稍后重试")
                 await self._wait(self.cfg.check_interval())
@@ -803,24 +806,23 @@ class RecordTask:
                     first_wait = 8.0
                 chunk_now = self.size - self._base_bytes
                 if chunk_now <= 0 and time.time() - attempt_started > first_wait:
-                    self._no_data = True
-                    # 连续两次都没出数据才回等待；只失败一次就先重试，别把整场打断。
-                    self._no_data_streak += 1
-                    # 另有「连续多少次尝试一个字节都没拿到」，用来逐步拉长检测间隔，
-                    # 免得停播的房间每分钟刷一条 WARN。
-                    self._zero_streak += 1
-                    # 前两次用 WARN 提醒用户；再往后就是「接口说在播、实际拉不到数据」，
-                    # 属于会自己恢复的情况，降成 INFO，别让日志一直亮黄灯。
-                    if self._zero_streak <= 2:
-                        if self.platform == "huya":
-                            zero_tail = "（连续 2 次就落盘并自动重启录制）"
+                    # 虎牙的「没数据」全部交给 _huya_tick() 判定（两层模型），
+                    # 这里只负责把这一次尝试结束掉，不记账、不打日志——
+                    # 否则会和 _huya_tick() 的「连续第 N 次」两套编号同时出现。
+                    if self.platform != "huya":
+                        self._no_data = True
+                        # 连续两次都没出数据才回等待；只失败一次就先重试，别把整场打断。
+                        self._no_data_streak += 1
+                        # 另有「连续多少次尝试一个字节都没拿到」，用来逐步拉长检测间隔，
+                        # 免得停播的房间每分钟刷一条 WARN。
+                        self._zero_streak += 1
+                        # 前两次用 WARN 提醒用户；再往后属于会自己恢复的情况，降成 INFO。
+                        if self._zero_streak <= 2:
+                            log("WARN", f"{anchor} {int(first_wait)} 秒没有收到任何数据"
+                                        f"（第 {self._no_data_streak} 次）（连续 2 次就回到等待开播）")
                         else:
-                            zero_tail = "（连续 2 次就回到等待开播）"
-                        log("WARN", f"{anchor} {int(first_wait)} 秒没有收到任何数据"
-                                    f"（第 {self._no_data_streak} 次）{zero_tail}")
-                    else:
-                        log("INFO", f"{anchor} 仍然拉不到数据（连续第 {self._zero_streak} 次），"
-                                    f"检测间隔已放慢")
+                            log("INFO", f"{anchor} 仍然拉不到数据（连续第 {self._zero_streak} 次），"
+                                        f"检测间隔已放慢")
                     if self._proc:
                         with contextlib.suppress(ProcessLookupError):
                             self._proc.terminate()
@@ -896,12 +898,13 @@ class RecordTask:
             # 只有一条线路，录到了就继续（虎牙走分片续录），没录到就回等待开播。
             healthy = chunk_bytes > 512 * 1024 or (code in (0, None) and self.elapsed >= 20)
             if chunk_bytes <= 0 and not self._stop.is_set():
-                self._no_data = True
-                self._no_data_streak += 1
-                self._zero_streak += 1
                 if self._last_error_lines:
                     log("WARN", f"{anchor} 这一段没出数据，ffmpeg 最后一行："
                                   f"{self._last_error_lines[-1]}")
+                if self.platform != "huya":
+                    self._no_data = True
+                    self._no_data_streak += 1
+                    self._zero_streak += 1
                 self._discard_empty_files(out_dir, prefix)
             break
 
@@ -1019,6 +1022,10 @@ class RecordTask:
                            f"上游列表提前结束")
                 log("WARN", f"{label} {why}（已录 {self.size_text}），"
                             f"换下一条线路接着录（连续第 {self._line_fails} 次）")
+            # 运行期的证据比探活更硬：ffmpeg 真的跑过了，拉黑 5 分钟让下次解析直接跳过。
+            if self._line_key:
+                with contextlib.suppress(Exception):
+                    huya_mod.mark_bad_key(self._line_key)
             self._rotate_route()
             self._force_probe = True
             with contextlib.suppress(Exception):
