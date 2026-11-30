@@ -43,7 +43,8 @@ def _fmt_size(num: float) -> str:
 
 
 def _start_hls_proxy(url: str, platform: str, room_url: str = "",
-                     cookie: str = "", proxy_addr: str = "") -> HlsProxy | None:
+                     cookie: str = "", proxy_addr: str = "",
+                     quiet: bool = False) -> HlsProxy | None:
     """m3u8 地址才需要本地中转（把分片的相对 URI 改写成带签名的绝对地址）。"""
     if ".m3u8" not in url.lower():
         return None
@@ -70,7 +71,9 @@ def _start_hls_proxy(url: str, platform: str, room_url: str = "",
 
         proxy = HlsProxy(url, headers, signer=signer)
         proxy.start()
-        log("INFO", f"HLS 中转已启动 → {proxy.local_url}")
+        # 同一条直播会反复续段，每次都打一行会把日志刷满；只在这一场第一次启动时记。
+        if not quiet:
+            log("INFO", f"HLS 中转已启动 → {proxy.local_url}")
         return proxy
     except Exception as exc:  # noqa: BLE001
         log("WARN", f"HLS 中转启动失败（改用原始地址）：{exc}")
@@ -118,6 +121,7 @@ class RecordTask:
         # 所以要记的就只有：连续失败次数、这一段是不是「卡住」。
         self._line_fails = 0
         self._stalled_chunk = False
+        self._hls_logged = False
         self._no_data = False
         self._no_data_streak = 0
         self._zero_streak = 0
@@ -252,6 +256,7 @@ class RecordTask:
         self._no_data_streak = 0
         self._line_fails = 0
         self._stalled_chunk = False
+        self._hls_logged = False
         self._chunk_index = 0
         self._parts: list[str] = []
         self.size = 0
@@ -663,13 +668,12 @@ class RecordTask:
         # ffmpeg 直接按分段时长把成品切到保存目录，不写清单、不经过临时目录。
         ffmpeg_split = split
         seg_start = 0
-        seg_list = ""
+        # 不让 ffmpeg 自己写 -segment_list：分片信息与分片时长由我们的两份文本负责，
+        # 否则临时目录里会多出第三份「index.txt」。
         if shard_mode:
-            seg_list = os.path.join(self._tmp_dir, f"{prefix}_{stamp}.index.txt")
-            if True:
-                # 续段时序号从已有最大分片 +1 开始，不然新起的 ffmpeg 会从 000
-                # 重新编号，把上一段录好的分片覆盖掉。
-                seg_start = self._max_shard_index(self._tmp_dir, prefix) + 1
+            # 续段时序号从已有最大分片 +1 开始，不然新起的 ffmpeg 会从 000
+            # 重新编号，把上一段录好的分片覆盖掉。
+            seg_start = self._max_shard_index(self._tmp_dir, prefix) + 1
 
         def make_pattern(index: int) -> str:
             # 每条候选线路用独立文件名：否则后一条线路重开会把前一条已录的数据覆盖掉，
@@ -709,14 +713,16 @@ class RecordTask:
             # HLS 播放列表里常是相对 URI（B站 fMP4 尤其如此），ffmpeg 解析时会丢掉
             # playlist 上的签名 query 导致分片 403，这里过一层本地中转把它改写绝对。
             proxy = _start_hls_proxy(candidate, self.platform, room_url=self.url,
+                                 quiet=self._hls_logged,
                                      cookie=self.cfg.cookie(self.platform),
                                      proxy_addr="")
+            if proxy is not None:
+                self._hls_logged = True
             target = proxy.local_url if proxy else candidate
             out_pattern = make_pattern(index)
             self.current_file = os.path.basename(out_pattern.replace("%03d", "000").replace("%04d", "0000"))
             cmd = self._build_cmd(target, out_pattern, chunk_fmt, ffmpeg_split, shard_seconds,
                                   allow_any_ext=bool(proxy), seg_start=seg_start,
-                                  seg_list=seg_list,
                                   seg_fmt="mpegts" if shard_mode else "")
             try:
                 spawn_kwargs: dict[str, Any] = {}
@@ -993,8 +999,6 @@ class RecordTask:
             self.note = ("虎牙签名到期自动续录（分片继续攒，攒够时长再合并）"
                          if self._shard_mode else "虎牙签名到期自动续录（每段单独成文件）")
             self.push(force=True)
-            log("INFO", f"{label} 这一段录到 {_fmt_size(chunk)}（累计 {self.size_text}），"
-                        f"换新签名接着录")
 
         # 场层：只在线路失败时问一次接口——「8 秒不动」或「一个字节都没出」。
         # 线路正常时不打扰接口（旧版每 60 秒问一次，属于白问）。
@@ -1088,30 +1092,24 @@ class RecordTask:
         cache[key] = dur
         return dur
 
-    def _manifest(self) -> str:
-        """成品清单（一行一个 partNNN）：录制中写在临时分片目录，收尾再挪进保存目录。"""
+    def _batch_base(self) -> tuple[str, str]:
         prefix = self._session_prefix or self._files_prefix
         base = getattr(self, "_tmp_dir", "") or self.out_dir
-        return os.path.join(base, f"{prefix}.index.txt") if (prefix and base) else ""
+        return prefix, base
 
-    def _manifest_append(self, line: str) -> None:
-        path = self._manifest()
-        if not path:
-            return
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(f"{datetime.now().strftime('%H:%M:%S')}\t{line}\n")
-        except OSError:
-            pass
-
-    def _batch_path(self, seq: int) -> str:
-        """这一批分片的清单文本（和分片一起躺在临时目录里）。"""
-        prefix = self._session_prefix or self._files_prefix
-        base = getattr(self, "_tmp_dir", "") or self.out_dir
+    def _batch_info_path(self, seq: int) -> str:
+        """这一批分片的「分片信息」文本（文件名 + 大小）。"""
+        prefix, base = self._batch_base()
         if not prefix or not base:
             return ""
         return os.path.join(base, f"{prefix}_part{seq:03d}.shards.txt")
+
+    def _batch_dur_path(self, seq: int) -> str:
+        """这一批分片的「分片时长」文本（文件名 + 时长）。"""
+        prefix, base = self._batch_base()
+        if not prefix or not base:
+            return ""
+        return os.path.join(base, f"{prefix}_part{seq:03d}.durations.txt")
 
     def _batch_target(self) -> float:
         return float(getattr(self, "_split_time", 0) or self.cfg.split_seconds() or 600)
@@ -1120,55 +1118,44 @@ class RecordTask:
         self._batch_rows = []
         self._batch_names = set()
 
-    def _write_batch_manifest(self, path: str, done: bool) -> None:
-        """把「这一批还没合并的分片」实时写进清单文本（每轮都整篇重写）。"""
-        if not path:
+    def _write_batch_files(self, seq: int, done: bool = False) -> None:
+        """把这一批还没合并的分片实时写进两份文本：分片信息 / 分片时长。"""
+        info_path, dur_path = self._batch_info_path(seq), self._batch_dur_path(seq)
+        if not info_path or not dur_path:
             return
         rows = list(getattr(self, "_batch_rows", []) or [])
         total_size = sum(int(r[1] or 0) for r in rows)
         total_secs = sum(float(r[2] or 0.0) for r in rows)
-        lines = [f"# {self.anchor or self.url} 分片清单（每行一个分片：文件名\t大小\t时长）"]
-        for name, size, dur in rows:
-            lines.append(f"{name}\t{_fmt_size(size)}\t{float(dur):.1f} 秒")
+        anchor = self.anchor or self.url
+        target = self._batch_target()
+
+        info = [f"# {anchor} 分片信息（每行一个分片：文件名\t大小）"]
+        info += [f"{name}\t{_fmt_size(size)}" for name, size, _dur in rows]
+        dur = [f"# {anchor} 分片时长（每行一个分片：文件名\t时长）"]
+        dur += [f"{name}\t{float(d):.1f} 秒" for name, _size, d in rows]
         if done:
-            lines.append(f"# 合计 {len(rows)} 个分片\t{_fmt_size(total_size)}\t"
-                         f"{total_secs:.1f} 秒（{total_secs / 3600.0:.2f} 小时）")
+            info.append(f"# 本批 {len(rows)} 个分片\t{_fmt_size(total_size)}")
+            dur.append(f"# 本批 {len(rows)} 个分片\t{total_secs:.1f} 秒"
+                       f"（{total_secs / 3600.0:.2f} 小时）")
         else:
-            lines.append(f"# 已累计 {len(rows)} 个分片\t{_fmt_size(total_size)}\t"
-                         f"{total_secs:.1f} 秒（目标 {self._batch_target():.0f} 秒）")
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
-        except OSError:
-            pass
+            info.append(f"# 已累计 {len(rows)} 个分片\t{_fmt_size(total_size)}"
+                        f"（目标 {target:.0f} 秒）")
+            dur.append(f"# 已累计 {len(rows)} 个分片\t{total_secs:.1f} 秒"
+                       f"（目标 {target:.0f} 秒）")
 
-    def _manifests_dir(self) -> str:
-        """分片清单的归档目录：程序数据目录下的 manifests\\（绝不往保存路径里塞 txt）。"""
-        try:
-            path = os.path.join(paths.data_dir(), "manifests")
-            os.makedirs(path, exist_ok=True)
-            return path
-        except OSError:
-            return ""
+        for path, lines in ((info_path, info), (dur_path, dur)):
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+            except OSError:
+                pass
 
-    def _move_manifests(self) -> None:
-        """收尾：把临时目录里还没归档的清单文本挪到 data\\manifests\\。"""
-        tmp_dir = getattr(self, "_tmp_dir", "")
-        dest = self._manifests_dir()
-        if not tmp_dir or not dest or not os.path.isdir(tmp_dir):
-            return
-        prefix = self._session_prefix or self._files_prefix
-        moved = 0
-        for name in sorted(os.listdir(tmp_dir)):
-            # 只归档「这一批分片清单」；整场成品清单（<名字>.index.txt）和
-            # ffmpeg 自己的分片原始列表都随临时目录删掉。
-            if not (name.startswith(f"{prefix}_part") and name.endswith(".shards.txt")):
-                continue
-            with contextlib.suppress(OSError):
-                os.replace(os.path.join(tmp_dir, name), os.path.join(dest, name))
-                moved += 1
-        if moved:
-            log("INFO", f"{self.anchor or self.url} 分段清单已归档到 {dest}（{moved} 个文本）")
+    def _drop_batch_files(self, seq: int) -> None:
+        """这一批合并进保存目录之后，把它的两份文本删掉（下一批会新建）。"""
+        for path in (self._batch_info_path(seq), self._batch_dur_path(seq)):
+            if path:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
 
     def _sync_segments(self) -> None:
         """卡片上的「第 N 段」= 已合并进保存目录的段数 + 正在录的这段。
@@ -1253,8 +1240,8 @@ class RecordTask:
                 rows.append((name, size, self._shard_duration(path)))
                 names.add(name)
             if rows:
-                # 清单实时更新（用户要求：文本要跟着分片走）
-                self._write_batch_manifest(self._batch_path(self._part_seq), False)
+                # 两份文本实时更新（用户要求：文本要跟着分片走）
+                self._write_batch_files(self._part_seq, False)
 
             total = sum(float(r[2] or 0.0) for r in rows)
             if not rows or (not force and total < self._batch_target()):
@@ -1299,13 +1286,8 @@ class RecordTask:
                     self._dm_switch_part(self._part_seq)
                     self.push(force=True)
 
-            # 这一批的清单定稿后归档到 data\manifests\，不放进保存路径；下一批用新的一份
-            man = self._batch_path(self._part_seq)
-            self._write_batch_manifest(man, True)
-            dest = self._manifests_dir()
-            if dest:
-                with contextlib.suppress(OSError):
-                    os.replace(man, os.path.join(dest, os.path.basename(man)))
+            # 这一批已经合进保存目录，它的两份文本就没用了（用户要求：合并完成即删除）
+            self._drop_batch_files(self._part_seq)
             for path in group:
                 with contextlib.suppress(OSError):
                     os.remove(path)
@@ -1316,9 +1298,6 @@ class RecordTask:
             self._merging = False
             self.note = self._merge_note_prev
             self.push(force=True)
-            self._manifest_append(
-                f"part{seq:03d}\t{os.path.basename(final)}\t"
-                f"{len(group)} 个分片\t{total:.1f} 秒")
             log("INFO", f"{self.anchor or self.url} 合并完成：{os.path.basename(final)}"
                         f"（{len(group)} 个分片 / {total:.1f} 秒 / {batch_mb:.1f} MB）→ {self.out_dir}")
             self._batch_reset()
@@ -1368,8 +1347,6 @@ class RecordTask:
             except Exception as exc:  # noqa: BLE001
                 log("WARN", f"{self.anchor or self.url} 收尾合并失败（分片已保留）："
                             f"{type(exc).__name__}: {exc}")
-            # 清单文本（成品清单 + 每批分片清单）从临时目录挪进保存目录
-            self._move_manifests()
             try:
                 for name in os.listdir(tmp_dir):
                     with contextlib.suppress(OSError):
@@ -1606,7 +1583,7 @@ class RecordTask:
 
     def _build_cmd(self, stream_url: str, out_pattern: str, fmt: str,
                    split: bool, split_time: int, allow_any_ext: bool = False,
-                   seg_start: int = 0, seg_list: str = "",
+                   seg_start: int = 0,
                    seg_fmt: str = "") -> list[str]:
         cmd = [
             paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "info", "-nostats",
@@ -1660,10 +1637,6 @@ class RecordTask:
         if split and seg_start > 0:
             # 续段时接着编号，不能从 000 重来（会覆盖已录好的分片）。
             seg += ["-segment_start_number", str(seg_start)]
-        if split and seg_list:
-            # 用户要的「用个文本记录每个分片」：ffmpeg 边录边把分片名写进清单。
-            seg += ["-segment_list", seg_list, "-segment_list_type", "flat",
-                    "-segment_list_flags", "+live"]
         if fmt == "mp3":
             cmd += ["-map", "0:a", "-c:a", "libmp3lame", "-b:a", "192k"]
             cmd += seg + ["-segment_format", "mp3"] if split else ["-f", "mp3"]

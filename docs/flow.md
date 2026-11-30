@@ -1,6 +1,6 @@
 # LiveRec 录制链路：取流 → 录制 → 续段 → 合并
 
-> 适用于 **v0.3.1**。虎牙已经从「一堆失败计数器 + 自动重启」改成 **两层模型**（见第 4 节），
+> 适用于 **v0.3.2**。虎牙已经从「一堆失败计数器 + 自动重启」改成 **两层模型**（见第 4 节），
 > 其它三个平台没有改动。本文按函数名定位，不写行号（行号每版都会变）。
 
 ---
@@ -137,11 +137,12 @@ room_id → mp_data（房间信息缓存）→ is_live?
 ```
 取 min_size=1 的分片
 force=False：去掉最后一片（正在写）+ 刚切出不到 1.5 秒的
-登记进 _batch_rows / _batch_names → 每轮重写实时清单 partNNN.shards.txt
+登记进 _batch_rows / _batch_names → 每轮重写两份实时文本：
+  partNNN.shards.txt（文件名 + 大小）、partNNN.durations.txt（文件名 + 时长）
 按分片媒体时长累计 ≥ _batch_target()（房间/全局的单段时长，默认 1800 秒）才合并
   → 日志「<原因>，开始合并 N 个分片（共 X MB，约 Y 秒）→ partNNN.ts，录制继续」
-  → 弹幕切下一段 → merge_parts → _publish_part → 清单归档 data\manifests\
-  → 删已并分片 → _part_seq+1 → 写 index.txt 一行
+  → 弹幕切下一段 → merge_parts → _publish_part
+  → 删掉这一批的两份文本 → 删已并分片 → _part_seq+1
 ```
 
 ### 7.3 `merge_parts` 四分支
@@ -160,7 +161,7 @@ force=False：去掉最后一片（正在写）+ 刚切出不到 1.5 秒的
 
 ### 7.5 收尾 `_finalize_shards(force=True)`
 
-把剩余分片全部并完 → 归档清单 → 删 `merge-tmp\<前缀>\` → 日志「分段录制结束，共 N 个文件」
+把剩余分片全部并完 → 删 `merge-tmp\<前缀>\`（连同那两份文本）→ 日志「分段录制结束，共 N 个文件」
 （N=0 且这一段没数据时不打日志）。
 
 **非分片模式**：非虎牙由 ffmpeg 按 `-segment_time` 直接切成品进保存目录（无临时目录、无清单）；
