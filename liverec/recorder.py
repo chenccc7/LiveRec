@@ -41,6 +41,22 @@ def _fmt_size(num: float) -> str:
         num /= 1024
     return f"{num:.2f} TB"
 
+def _md5_of(path: str, chunk: int = 1024 * 1024) -> str:
+    """算文件的 md5，用来判断「换地址之后有没有把同一段又下一遍」。"""
+    import hashlib
+    h = hashlib.md5()
+    try:
+        with open(path, "rb") as fp:
+            while True:
+                data = fp.read(chunk)
+                if not data:
+                    break
+                h.update(data)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
 
 def _start_hls_proxy(url: str, platform: str, room_url: str = "",
                      cookie: str = "", proxy_addr: str = "",
@@ -69,7 +85,8 @@ def _start_hls_proxy(url: str, platform: str, room_url: str = "",
                 # wsTime 真过期时由录制端换段重新 resolve 拿新的。
                 return huya_mod.resign(candidate) or candidate
 
-        proxy = HlsProxy(url, headers, signer=signer)
+        # key 用房间地址：分片去重表要跨「换地址续录」的多个代理实例共享
+        proxy = HlsProxy(url, headers, signer=signer, key=room_url or url)
         proxy.start()
         # 同一条直播会反复续段，每次都打一行会把日志刷满；只在这一场第一次启动时记。
         if not quiet:
@@ -1167,10 +1184,11 @@ class RecordTask:
         anchor = self.anchor or self.url
         target = self._batch_target()
 
-        info = [f"# {anchor} 分片信息（每行一个分片：文件名\t大小）"]
-        info += [f"{name}\t{_fmt_size(size)}" for name, size, _dur in rows]
+        info = [f"# {anchor} 分片信息（每行一个分片：文件名\t大小\tmd5）"]
+        info += [f"{r[0]}\t{_fmt_size(r[1])}\t{(r[3] if len(r) > 3 else '') or '—'}"
+                 for r in rows]
         dur = [f"# {anchor} 分片时长（每行一个分片：文件名\t时长）"]
-        dur += [f"{name}\t{float(d):.1f} 秒" for name, _size, d in rows]
+        dur += [f"{r[0]}\t{float(r[2] or 0.0):.1f} 秒" for r in rows]
         if done:
             info.append(f"# 本批 {len(rows)} 个分片\t{_fmt_size(total_size)}")
             dur.append(f"# 本批 {len(rows)} 个分片\t{total_secs:.1f} 秒"
@@ -1275,7 +1293,11 @@ class RecordTask:
                     size = os.stat(path).st_size
                 except OSError:
                     continue
-                rows.append((name, size, self._shard_duration(path)))
+                # md5 只作为清单信息保留：我们录到的是 ffmpeg 重新封装后的分片，
+                # 同一段直播内容两次封装的字节并不相同，所以不能靠它去重。
+                # 真正的去重在 HLS 中转那一层按「上游分片」做（见 liverec/hlsproxy.py）。
+                digest = _md5_of(path)
+                rows.append((name, size, self._shard_duration(path), digest))
                 names.add(name)
             if rows:
                 # 两份文本实时更新（用户要求：文本要跟着分片走）
@@ -1647,6 +1669,9 @@ class RecordTask:
             # 从「倒数第 2 个分片」起播：比最新分片早约 4 秒，续段/重连时
             # 这一段会和上一段结尾重叠，宁可重复几秒也不要在接缝处丢内容
             # （用户要求「上半段结尾和下半段开头重叠一点」）。
+            # 起播点保持「倒数第 1 个分片」。多回退确实能把接缝那几秒补回来，
+            # 但 ffmpeg 会把分片重新封装，字节和上一段不同，md5 挡不住这种重复，
+            # 结果就是「补了缝但也把重复内容录进去」，所以这里不靠回退补缝。
             cmd += ["-http_persistent", "0", "-live_start_index", "-1"]
         else:
             cmd += [

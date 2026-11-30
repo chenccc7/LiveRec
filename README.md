@@ -43,7 +43,7 @@
 | 抖音  | ✅   | ✅   | 原画需要登录 Cookie；弹幕走 webcast WebSocket（需要 ttwid）    |
 | B站  | ✅   | ✅   | 未登录最高「超清」，填了 Cookie 才有「原画」；弹幕走 danmaku WebSocket |
 | 斗鱼  | ✅   | ✅   | 取最高码率线路；弹幕走裸 TCP（独立心跳，不会两分钟一断）                   |
-| 虎牙  | ✅   | ✅   | 走 HLS（几秒一片），分片先落临时目录、攒够时长再合并；签名按官方模板算、到期前主动换签；线路/在播判定拆成**两层**：线路层只管换线，场层只管在不在播 |
+| 虎牙  | ✅   | ✅   | 走 HLS（几秒一片），分片先落临时目录、攒够时长再合并；签名按官方模板算、到期前主动换签；线路/在播判定拆成**两层**：线路层只管换线，场层只管在不在播；换地址续录时**中转层按上游分片去重**，不会把同一段再录一遍 |
 
 支持的链接形态：`live.douyin.com/<rid>`、`v.douyin.com` 短链、`www.douyin.com/follow/live/<rid>`、
 `live.bilibili.com/<rid>`、`www.huya.com/<rid>`、`www.douyu.com/<rid>`。
