@@ -644,6 +644,22 @@ def drop_cache(url: str) -> None:
         pass
 
 
+def refresh_route(url: str) -> None:
+    """只丢房间信息缓存、保留线路游标（虎牙换线时用）。"""
+    try:
+        _huya_module().refresh(url)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def rotate_route(url: str) -> None:
+    """把线路游标推进一格：下一次解析换下一条候选（真正换线）。"""
+    try:
+        _huya_module().rotate(url)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _resolve_huya(url: str, quality_code: str, cookie: str, proxy: str) -> dict[str, Any]:
     return _huya_module().resolve(url, quality_code, cookie, proxy)
 

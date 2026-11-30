@@ -762,6 +762,42 @@ def drop_cache(url: str) -> None:
     _PREFERRED.pop(room, None)
 
 
+def refresh(url: str) -> None:
+    """只丢掉房间信息缓存（下次重新问 mp.huya.com），**保留**线路游标。
+
+    换线必须用这个：drop_cache() 会把 _PREFERRED 一起清掉，下一轮又从第 0 个
+    候选开始，结果就是「换了个寂寞」——永远在同一条线路上循环。
+    """
+    match = re.search(r"huya\.com/([^/?#]+)", url or "")
+    if not match:
+        return
+    room = match.group(1)
+    for key in [k for k in list(_MP_CACHE) if k.split("|", 1)[0] in (room, room.lower())]:
+        _MP_CACHE.pop(key, None)
+
+
+def rotate(url: str) -> None:
+    """把线路游标推进一格，并丢掉房间信息缓存：下一次 resolve 换下一条候选。"""
+    match = re.search(r"huya\.com/([^/?#]+)", url or "")
+    if not match:
+        return
+    room = match.group(1)
+    refresh(url)
+    _PREFERRED[room] = _PREFERRED.get(room, 0) + 1
+
+
+def live_state(url: str, cookie: str = "", proxy: str = "") -> bool | None:
+    """问一次接口，返回主播此刻是否在播；查不到返回 None。"""
+    room = room_id(url, proxy)
+    if not room:
+        return None
+    try:
+        data = mp_data(room, cookie, proxy, 0.0)
+    except Exception:  # noqa: BLE001
+        return None
+    return is_live(data)
+
+
 def resign(url: str, to_flv: bool = False) -> str | None:
     """用原地址里的签名材料重算一次 wsSecret（不重新请求房间接口）。"""
     if not url:
