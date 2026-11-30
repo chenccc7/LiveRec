@@ -151,6 +151,7 @@ class DanmakuSession:
         # 保证「弹幕文件数 == 视频段数」，而不是按墙钟时间自己切。
         self.external_parts = bool(external_parts)
         self.seg_index = 0
+        self._part_started = False
         self.jsonl_parts: list[str] = []
         self.jsonl_path = self._part_path(0)
         self.count = 0
@@ -171,8 +172,10 @@ class DanmakuSession:
             return
         self.seg_index = index
         self.jsonl_path = path
+        # 文件是第一次写入时才落盘的（这一声「另存」也留到那时候再打，
+        # 否则某段没人说话会打出一个根本不存在的文件）
+        self._part_started = False
         os.makedirs(self._folder, exist_ok=True)
-        log("INFO", f"[弹幕] {self.anchor} 第 {index + 1} 段的弹幕另存：{os.path.basename(path)}")
 
     def switch_part(self, index: int) -> None:
         """录制端发布第 index 个视频成品后调用：后续弹幕写进同编号的文件。
@@ -188,6 +191,7 @@ class DanmakuSession:
         import asyncio
 
         os.makedirs(os.path.dirname(self.jsonl_path), exist_ok=True)
+        self._part_started = False
         self.jsonl_parts = [self.jsonl_path]
         STORE.start_session(self.session_id, self.platform, self.room_key,
                             self.anchor, self.jsonl_path, self.video_dir)
@@ -257,7 +261,14 @@ class DanmakuSession:
             index = int(row["offset_ms"] // (self.segment_seconds * 1000))
             if index != self.seg_index:
                 self._rotate(index)
+        if not self._part_started:
+            # 第一次写这一段的文件：这时候文件才真的会出现，日志也才准
+            self._part_started = True
+            if self.jsonl_path not in self.jsonl_parts:
                 self.jsonl_parts.append(self.jsonl_path)
+            if self.external_parts or self.segment_seconds > 0:
+                log("INFO", f"[弹幕] {self.anchor} 第 {self.seg_index + 1} 段的弹幕写入："
+                            f"{os.path.basename(self.jsonl_path)}")
         self.count += 1
         try:
             with open(self.jsonl_path, "a", encoding="utf-8") as fh:

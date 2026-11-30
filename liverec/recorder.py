@@ -119,6 +119,9 @@ class RecordTask:
         self._huya_stall_streak = 0
         self._force_probe = False
         self._end_reason = ""
+        self._merging = False
+        self._merge_note_prev = ""
+        self._disk_at = 0.0
         # 分片模式（虎牙 + 开了分段录制）：分片先落临时目录，攒够分段时长再合并
         self._shard_mode = False
         self._flushing = False
@@ -200,6 +203,8 @@ class RecordTask:
             "nextCheck": int(self.next_check_at * 1000) if self.next_check_at else 0,
             "checkInterval": self.cfg.check_interval(),
             "note": self.note,
+            # 合并分片时卡片要有个明确的「在干活」标记，否则体积/时长不动像卡死
+            "merging": bool(getattr(self, "_merging", False)),
         }
 
     def push(self, force: bool = False) -> None:
@@ -251,6 +256,9 @@ class RecordTask:
         self._huya_stall_streak = 0
         self._force_probe = False
         self._end_reason = ""
+        self._merging = False
+        self._merge_note_prev = ""
+        self._disk_at = 0.0
         self._shard_mode = False
         self._flushing = False
         self._finalize_task = None
@@ -1233,14 +1241,35 @@ class RecordTask:
                 break
             name = f"{prefix}_part{self._part_seq:03d}"
             staged = os.path.join(tmp_dir, name + ".ts")
-            ok, msg = concat.merge_parts(group, staged)
-            if not ok:
-                log("WARN", f"{self.anchor or self.url} 分片合并失败（分片已保留）：{msg}")
-                return
-            final = self._publish_part(staged, name)
-            if not final:
-                log("WARN", f"{self.anchor or self.url} 分段成品转封装失败，TS 先留在临时目录：{name}.ts")
-                return
+            batch_mb = sum(int(r[1] or 0) for r in rows) / (1024 * 1024)
+            # 先告诉用户「开始合并」（之前只在成功之后才打一行，中间那几分钟像卡死），
+            # 同时把弹幕切到下一段：分片已经录完了，后面进来的弹幕属于下一个成品。
+            log("INFO", f"{self.anchor or self.url} 开始合并 {len(group)} 个分片"
+                        f"（共 {batch_mb:.1f} MB，约 {total:.1f} 秒）→ {name}.ts，录制继续")
+            self._merging = True
+            self._merge_note_prev = self.note
+            self.note = (f"正在合并 {len(group)} 个分片（{batch_mb:.1f} MB / 约 {total:.0f} 秒），"
+                         f"录制继续")
+            self.push(force=True)
+            self._dm_switch_part(self._part_seq + 1)
+            merged = False
+            try:
+                ok, msg = concat.merge_parts(group, staged)
+                if not ok:
+                    log("WARN", f"{self.anchor or self.url} 分片合并失败（分片已保留）：{msg}")
+                    return
+                final = self._publish_part(staged, name)
+                if not final:
+                    log("WARN", f"{self.anchor or self.url} 分段成品转封装失败，TS 先留在临时目录：{name}.ts")
+                    return
+                merged = True
+            finally:
+                # 正常、失败、异常都要复位：否则卡片会一直停在「正在合并」
+                if not merged:
+                    self._merging = False
+                    self.note = self._merge_note_prev
+                    self._dm_switch_part(self._part_seq)
+                    self.push(force=True)
 
             # 这一批的清单定稿后归档到 data\manifests\，不放进保存路径；下一批用新的一份
             man = self._batch_path(self._part_seq)
@@ -1256,13 +1285,14 @@ class RecordTask:
             seq = self._part_seq
             self._part_seq += 1
             self.segments = self._part_seq
-            # 视频第 seq 段已经落盘，后面的弹幕写进同编号的文件
-            self._dm_switch_part(self._part_seq)
+            self._merging = False
+            self.note = self._merge_note_prev
+            self.push(force=True)
             self._manifest_append(
                 f"part{seq:03d}\t{os.path.basename(final)}\t"
                 f"{len(group)} 个分片\t{total:.1f} 秒")
-            log("INFO", f"{self.anchor or self.url} 分段录制：{len(group)} 个分片合并成 "
-                        f"{os.path.basename(final)}（{total:.1f} 秒）→ {self.out_dir}")
+            log("INFO", f"{self.anchor or self.url} 合并完成：{os.path.basename(final)}"
+                        f"（{len(group)} 个分片 / {total:.1f} 秒 / {batch_mb:.1f} MB）→ {self.out_dir}")
             self._batch_reset()
             if not force:
                 break
@@ -1696,6 +1726,8 @@ class RecordTask:
         分片模式下 ffmpeg 每段重启，自报的 bitrate 只是个瞬时值（实测能一直卡在
         350 Kbps），所以统一改用「体积增长 / 时间」估算，卡片显示才和文件对得上。
         """
+        if getattr(self, "_merging", False):
+            return
         now = time.time()
         size = float(self.size or 0)
         if self._rate_t <= 0 or self._rate_bytes <= 0:
@@ -1726,6 +1758,12 @@ class RecordTask:
         """以磁盘实际文件为准修正大小/分区数（比 ffmpeg 自报更可靠）。"""
         if not self.out_dir or not self._files_prefix:
             return
+        # 卡片每秒都要刷新体积：这里要保证「便宜」。合并大批次时保存目录/临时目录
+        # 正被合并进程猛读写，再逐文件 stat 会把界面拖住，所以最多 0.5 秒算一次。
+        now = time.time()
+        if now - getattr(self, "_disk_at", 0.0) < 0.5:
+            return
+        self._disk_at = now
         total = 0
         count = 0
         latest = ""

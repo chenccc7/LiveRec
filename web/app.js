@@ -455,6 +455,7 @@ function roomView(r) {
     danmaku: r.danmaku !== false,
     qualityNote: r.qualityNote || '',
     qualityActual: r.qualityActual || '',
+    merging: !!r.merging,
     note: r.note || '',
     checkSecs: Number(r.checkInterval) || Number(S.checkInterval) || 60,
     nextCheck: Number(r.nextCheck) || 0,
@@ -494,6 +495,10 @@ function renderCard(r0) {
         ? '弹幕录制：已开启（点击关闭，只录视频）'
         : '弹幕录制：已关闭（点击开启，切换时会重启录制任务）'}">
        <i class="autodot"></i>${r.danmaku ? '弹幕' : '无弹幕'}</button>`,
+    // 合并分片时给个明确标记（体积/时长会短暂停住，没这个像卡死）
+    r.merging
+      ? `<span class="tag merging" title="${escapeHtml(r.note || '正在合并分片')}">合并中</span>`
+      : '',
     // 每张卡片各自的无人值守开关：开着 = 下次启动会自动进入开播监测
     ``
   ].join('');

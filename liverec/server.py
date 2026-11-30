@@ -18,7 +18,7 @@ from .config import Config
 from .logbook import LOG, FileSink, log
 from .manager import Manager, sleep_forever
 
-APP_VERSION = "0.2.6"
+APP_VERSION = "0.2.7"
 FILE_SINK = FileSink()
 LOG.subscribe(FILE_SINK.write)
 
