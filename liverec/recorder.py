@@ -119,6 +119,7 @@ class RecordTask:
         self._huya_stall_streak = 0
         # 分片模式（虎牙 + 开了分段录制）：分片先落临时目录，攒够分段时长再合并
         self._shard_mode = False
+        self._flushing = False
         self._finalize_task = None
         self._session_prefix = ""
         self._tmp_dir = ""
@@ -241,6 +242,7 @@ class RecordTask:
         self._elapsed_base = 0.0
         self._huya_stall_streak = 0
         self._shard_mode = False
+        self._flushing = False
         self._finalize_task = None
         self._session_prefix = ""
         self._tmp_dir = ""
@@ -806,6 +808,7 @@ class RecordTask:
                 # 这不是「停录」，而是换一条新签名的地址接着录（每段单独落文件），
                 # 否则 ffmpeg 会挂在那里不动、卡片一直显示「录制中」但体积不变。
                 if (self.platform == "huya"
+                        and not getattr(self, "_flushing", False)
                         and (self.size > self._base_bytes or self._chunk_index > 0)
                         and time.time() - attempt_started > 20.0
                         and time.time() - self._last_growth > 8.0):
@@ -844,7 +847,10 @@ class RecordTask:
             if chunk_bytes > 0:
                 # 把这一段的字节并进累计基准：下一次重连（B站 HLS 断流、斗鱼换线）时
                 # 卡片上的「文件大小」要接着往上走，而不是只剩当前这一段的体积。
-                self._base_bytes = self.size
+                # 虎牙例外：它按「一段一签」续录，_base_bytes 由下面的续段分支推进，
+                # 这里若也写成 size，size - base 永远是 0，续段分支就再也进不去了。
+                if self.platform != "huya":
+                    self._base_bytes = self.size
                 if not shard_mode:
                     # 分片模式下每片本身就是成品文件，不进「待拼接」清单
                     self._remember_part()
@@ -1103,9 +1109,17 @@ class RecordTask:
         if lock is not None and not lock.acquire(blocking=False):
             # 另一个线程正在合并（收尾线程 vs 录制循环），这一轮跳过就行
             return
+        # 合并大分片（2 GB 级、几百上千个文件）时磁盘会被占满，ffmpeg 那边可能
+        # 几秒钟写不动；这期间先别让「8 秒没有写入数据」的看门狗误判。
+        self._flushing = True
         try:
             self._flush_ready_shards_locked(force=force)
         finally:
+            self._flushing = False
+            # 合并/删分片会改动磁盘上的文件，刚结束时体积可能和一条记录前一样；
+            # 把「最近一次增长」重置成现在，避免合并完立刻被判定成断流。
+            self._last_growth = time.time()
+            self._attempt_bytes = 0
             if lock is not None:
                 lock.release()
 
@@ -1253,6 +1267,7 @@ class RecordTask:
             threading.Thread(target=work, daemon=True).start()
         self._session_prefix = ""
         self._shard_mode = False
+        self._flushing = False
     def _remember_part(self) -> None:
         """把刚录完的那一段记下来，等这场直播结束统一拼接成一个文件。
 
