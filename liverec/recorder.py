@@ -133,6 +133,9 @@ class RecordTask:
         self._base_bytes = 0
         self.size_text = "0 B"
         self.bitrate = ""
+        self._rate_bytes = 0.0
+        self._rate_t = 0.0
+        self._rate_smooth = 0.0
         self.resolution = ""
         self.segments = 0
         self.current_file = ""
@@ -232,6 +235,9 @@ class RecordTask:
         self.size = 0
         self.size_text = "0 B"
         self.bitrate = ""
+        self._rate_bytes = 0.0
+        self._rate_t = 0.0
+        self._rate_smooth = 0.0
         self.resolution = ""
         self.segments = 0
         self.current_file = ""
@@ -703,8 +709,6 @@ class RecordTask:
         self.push(force=True)
         log("SUCCESS", f"{anchor} 开始录制（{platform_label} · {self.quality} · {fmt.upper()}）→ {out_dir}")
 
-        await self._start_danmaku(out_dir)
-
         healthy = False
         for index, candidate in enumerate(candidates):
             if self._stop.is_set():
@@ -748,9 +752,14 @@ class RecordTask:
             last_shard_check = 0.0
             pump = asyncio.create_task(self._pump())
             while True:
-                done, _ = await asyncio.wait({pump}, timeout=5)
+                done, _ = await asyncio.wait({pump}, timeout=1)
                 if done:
                     break
+                # 等真正写进第一批字节再开弹幕：死线路上一直拉不到数据的那几次尝试
+                # 不该留下跟视频对不上的空弹幕文件。
+                if self._dm_session is None and (
+                        self._attempt_bytes > 0 or self.size > (self._base_bytes or 0)):
+                    await self._start_danmaku(out_dir)
                 if shard_mode and time.time() - last_shard_check >= 5:
                     # 攒够「单段时长」就把临时分片合并成一个成品放进保存目录
                     last_shard_check = time.time()
@@ -1198,6 +1207,8 @@ class RecordTask:
             seq = self._part_seq
             self._part_seq += 1
             self.segments = self._part_seq
+            # 视频第 seq 段已经落盘，后面的弹幕写进同编号的文件
+            self._dm_switch_part(self._part_seq)
             self._manifest_append(
                 f"part{seq:03d}\t{os.path.basename(final)}\t"
                 f"{len(group)} 个分片\t{total:.1f} 秒")
@@ -1624,10 +1635,43 @@ class RecordTask:
                 self.bitrate = val.replace("bits/s", "bps")
         elif key == "progress":
             self._refresh_disk()
+            self._update_bitrate()
             if not self.bitrate and self.elapsed > 1 and self.size:
                 kbps = self.size * 8 / self.elapsed / 1000
                 self.bitrate = f"{kbps / 1000:.1f} Mbps" if kbps >= 1000 else f"{kbps:.0f} Kbps"
             self.push()
+
+    def _update_bitrate(self) -> None:
+        """按最近几秒的体积增量算码率。
+
+        分片模式下 ffmpeg 每段重启，自报的 bitrate 只是个瞬时值（实测能一直卡在
+        350 Kbps），所以统一改用「体积增长 / 时间」估算，卡片显示才和文件对得上。
+        """
+        now = time.time()
+        size = float(self.size or 0)
+        if self._rate_t <= 0 or self._rate_bytes <= 0:
+            self._rate_bytes, self._rate_t = size, now
+            return
+        gap = now - self._rate_t
+        # 窗口给到 15 秒：Windows 目录项大小是成块更新的，窗口太短会让码率一格一格跳
+        if gap < 15.0:
+            return
+        delta = size - self._rate_bytes
+        if delta <= 0:
+            # 体积没有增长（上游卡住/正在合并），如实显示 0，别留着上一段的旧值
+            if abs(delta) < 1024:
+                self.bitrate = "0 Kbps"
+                self._rate_smooth = 0.0
+            self._rate_bytes, self._rate_t = size, now
+            return
+        bps = delta * 8.0 / gap
+        self._rate_bytes, self._rate_t = size, now
+        self._rate_smooth = bps if self._rate_smooth <= 0 else self._rate_smooth * 0.6 + bps * 0.4
+        shown = self._rate_smooth
+        if shown >= 1_000_000:
+            self.bitrate = f"{shown / 1_000_000:.1f} Mbps"
+        else:
+            self.bitrate = f"{shown / 1000:.0f} Kbps"
 
     def _refresh_disk(self) -> None:
         """以磁盘实际文件为准修正大小/分区数（比 ffmpeg 自报更可靠）。"""
@@ -1709,7 +1753,11 @@ class RecordTask:
                 client, self.platform, self.url, self.anchor or self.url,
                 video_dir, self.room_id, self._on_danmaku,
                 danmaku_dir=self.cfg.danmaku_root(),
-                segment_seconds=int(getattr(self, "_split_time", 0) or 0),
+                # 虎牙分片模式：段数由视频成品驱动（见 _dm_switch_part），
+                # 这样弹幕文件数一定等于视频段数，不会因为断流重连多切一份。
+                segment_seconds=0 if getattr(self, "_shard_mode", False)
+                else int(getattr(self, "_split_time", 0) or 0),
+                external_parts=bool(getattr(self, "_shard_mode", False)),
             )
             self.session_id = self._dm_session.session_id
             await self._dm_session.start()
@@ -1721,6 +1769,16 @@ class RecordTask:
             self.danmaku_note = f"{type(exc).__name__}: {exc}"
             log("WARN", f"{self.anchor} 弹幕采集启动失败：{self.danmaku_note}")
         self.push(force=True)
+
+    def _dm_switch_part(self, index: int) -> None:
+        """视频成品发布后，把后续弹幕写进同编号的文件。"""
+        sess = getattr(self, "_dm_session", None)
+        if sess is None:
+            return
+        try:
+            sess.switch_part(index)
+        except Exception as exc:  # noqa: BLE001
+            log("WARN", f"{self.anchor or self.url} 弹幕分段切换失败：{exc}")
 
     async def _stop_danmaku(self) -> None:
         if self._dm_session is not None:

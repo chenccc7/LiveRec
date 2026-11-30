@@ -121,7 +121,8 @@ class DanmakuSession:
 
     def __init__(self, client, platform: str, room_key: str, anchor: str,
                  video_dir: str, room_id: str, on_event: Callable[[dict], None],
-                 danmaku_dir: str = "", segment_seconds: int = 0):
+                 danmaku_dir: str = "", segment_seconds: int = 0,
+                 external_parts: bool = False):
         self.client = client
         self.platform = platform
         self.room_key = room_key
@@ -146,6 +147,9 @@ class DanmakuSession:
         # 弹幕跟着视频分段：每过「分段时长」就换一个 jsonl，
         # 这样一场直播的弹幕和同一场的 N 个视频文件一一对应。
         self.segment_seconds = max(0, int(segment_seconds or 0))
+        # external_parts=True：分段由录制端（视频成品发布时）驱动，
+        # 保证「弹幕文件数 == 视频段数」，而不是按墙钟时间自己切。
+        self.external_parts = bool(external_parts)
         self.seg_index = 0
         self.jsonl_parts: list[str] = []
         self.jsonl_path = self._part_path(0)
@@ -156,7 +160,7 @@ class DanmakuSession:
 
     def _part_path(self, index: int) -> str:
         """第 index 段的弹幕文件路径。"""
-        if self.segment_seconds <= 0:
+        if self.segment_seconds <= 0 and not self.external_parts:
             return os.path.join(self._folder, f"{self.session_id}.jsonl")
         return os.path.join(self._folder, f"{self.session_id}_part{index:03d}.jsonl")
 
@@ -169,6 +173,15 @@ class DanmakuSession:
         self.jsonl_path = path
         os.makedirs(self._folder, exist_ok=True)
         log("INFO", f"[弹幕] {self.anchor} 第 {index + 1} 段的弹幕另存：{os.path.basename(path)}")
+
+    def switch_part(self, index: int) -> None:
+        """录制端发布第 index 个视频成品后调用：后续弹幕写进同编号的文件。
+
+        index 与视频的 partNNN 一一对应，所以一场录完两边段数相同。
+        """
+        if not self.external_parts or index < 0 or index == self.seg_index:
+            return
+        self._rotate(index)
 
     # ---------- 生命周期 ----------
     async def start(self) -> None:
@@ -240,7 +253,7 @@ class DanmakuSession:
             "repeat": int(evt.get("repeat") or 0),
         }
         # 到了下一段就换文件：offset_ms 是从这场开录算起的，除以分段时长就是段号
-        if self.segment_seconds > 0:
+        if self.segment_seconds > 0 and not self.external_parts:
             index = int(row["offset_ms"] // (self.segment_seconds * 1000))
             if index != self.seg_index:
                 self._rotate(index)
