@@ -79,10 +79,13 @@ def _start_hls_proxy(url: str, platform: str, room_url: str = "",
 
 # 虎牙「两层模型」的两个节奏：
 #   线路层——这条线路还能不能出数据；不能就换下一条（换线 + 探活 + 黑名单）
-#   场层  ——主播还在不在播；每 _ON_AIR_INTERVAL 秒问一次接口，不在播才收尾
-_ON_AIR_INTERVAL = 60.0
-# 线路连续失败时的退避：1 → 2 → 4 → 8 → 15 秒封顶，避免一秒钟刷一次接口
+#   场层  ——主播还在不在播；只在线路失败（8 秒不动 / 一个字节都没出）时问一次接口，不在播才收尾
+# 线路连续失败时的退避：1 → 2 → 4 → 8 → 15 秒；到了静默线再放慢到 60 秒一次
 _LINE_BACKOFF = (1.0, 2.0, 4.0, 8.0, 15.0)
+# 静默上限：连续失败到这个次数后，退避固定 60 秒、日志从 WARN 降成 INFO，
+# 免得「接口显示在播、实际一直拉不到」时每秒一条日志把日志文件刷爆。
+_LINE_SILENT_AFTER = 12
+_LINE_SILENT_BACKOFF = 60.0
 
 
 class RecordTask:
@@ -110,11 +113,10 @@ class RecordTask:
         self.title = ""
         self.platform = resolver.detect_platform(url)
         # 虎牙「两层模型」（方案 C）：
-        #   线路层只关心「这条线能不能出数据」→ 不能就换线，用一个失败次数控制退避；
-        #   场层只关心「主播还在不在播」→ 每 _ON_AIR_INTERVAL 秒问一次接口。
-        # 所以这里只需要两个量：连续失败次数、下次问在播的时刻。
+        #   线路层只关心「这条线能不能出数据」→ 不能就换线，用失败次数控制退避；
+        #   场层只关心「主播还在不在播」→ 只在线路失败时问一次接口（见 _huya_tick）。
+        # 所以要记的就只有：连续失败次数、这一段是不是「卡住」。
         self._line_fails = 0
-        self._on_air_at = 0.0
         self._stalled_chunk = False
         self._no_data = False
         self._no_data_streak = 0
@@ -249,7 +251,6 @@ class RecordTask:
         self._no_data = False
         self._no_data_streak = 0
         self._line_fails = 0
-        self._on_air_at = 0.0
         self._stalled_chunk = False
         self._chunk_index = 0
         self._parts: list[str] = []
@@ -948,13 +949,15 @@ class RecordTask:
 
         线路层：这一段没出数据，或出了数据但 8 秒不增长 → 换下一条线路；
                 黑名单与探活由 huya.resolve(probe=True) 负责，这里只推进游标 + 退避。
-        场层：  每 _ON_AIR_INTERVAL 秒问一次接口，接口说不在播才收尾回等待开播。
+        场层：  只在线路失败（8 秒不动 / 一个字节都没出）时问一次接口，
+            接口说不在播才收尾回等待开播；线路正常时不打扰接口。
 
         没有「自动重启」了：线路问题永远只是换线，只有「主播下播」才是这一场结束。
         """
         label = self.anchor or self.url
         chunk = self.size - self._base_bytes
         failed = chunk <= 0 or self._stalled_chunk
+        stalled = self._stalled_chunk
         self._stalled_chunk = False
 
         if chunk > 0:
@@ -964,12 +967,21 @@ class RecordTask:
             self._base_bytes = self.size
         if failed:
             self._line_fails += 1
+            silent = self._line_fails >= _LINE_SILENT_AFTER
             self.status = "recording"
             self.error = ""
-            self.note = f"这条线路没出数据，正在换下一条（连续第 {self._line_fails} 次）"
+            self.note = (f"这条线路没出数据，正在换下一条（连续第 {self._line_fails} 次）"
+                         if not silent else
+                         f"线路一直不通（连续第 {self._line_fails} 次），已放慢到 60 秒重试")
             self.push(force=True)
-            log("WARN", f"{label} 这条线路没出数据（已录 {self.size_text}），"
-                        f"换下一条线路接着录（连续第 {self._line_fails} 次）")
+            if silent:
+                # 静默期：不再每轮都刷 WARN，只留一条能看出「还在重试」的 INFO
+                log("INFO", f"{label} 线路仍不通（连续第 {self._line_fails} 次，已录 "
+                            f"{self.size_text}），已放慢到 60 秒重试一次")
+            else:
+                why = "这一段 8 秒没有再写入" if stalled else "这一段一个字节都没拉到"
+                log("WARN", f"{label} {why}（已录 {self.size_text}），"
+                            f"换下一条线路接着录（连续第 {self._line_fails} 次）")
             self._rotate_route()
             self._force_probe = True
             with contextlib.suppress(Exception):
@@ -984,9 +996,9 @@ class RecordTask:
             log("INFO", f"{label} 这一段录到 {_fmt_size(chunk)}（累计 {self.size_text}），"
                         f"换新签名接着录")
 
-        # 场层：接口说不在播才收尾；这里不等，回到 _run 循环后由「未开播」分支统一等待。
-        if time.time() >= self._on_air_at:
-            self._on_air_at = time.time() + _ON_AIR_INTERVAL
+        # 场层：只在线路失败时问一次接口——「8 秒不动」或「一个字节都没出」。
+        # 线路正常时不打扰接口（旧版每 60 秒问一次，属于白问）。
+        if failed:
             on_air = await self._huya_on_air()
             if on_air is False:
                 await self._stop_danmaku()
@@ -1003,9 +1015,12 @@ class RecordTask:
                 log("INFO", f"{label} 接口显示已下播，本场结束（{self.size_text}），回到等待开播")
                 return
 
-        # 换线退避：连续失败时不要一秒一次地打接口
+        # 换线退避：连续失败时不要一秒一次地打接口；到了静默线固定 60 秒
         if failed:
-            delay = _LINE_BACKOFF[min(self._line_fails, len(_LINE_BACKOFF)) - 1]
+            if self._line_fails >= _LINE_SILENT_AFTER:
+                delay = _LINE_SILENT_BACKOFF
+            else:
+                delay = _LINE_BACKOFF[min(self._line_fails, len(_LINE_BACKOFF)) - 1]
             await self._wait(delay)
         else:
             await self._wait(1.5)
