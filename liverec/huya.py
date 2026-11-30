@@ -586,6 +586,29 @@ def _pick_segment(text: str, base: str) -> str:
     return segs[-1] if segs else ""
 
 
+def _is_playlist(url: str) -> bool:
+    return url.lower().split("?")[0].endswith(".m3u8")
+
+
+def _read_text(sess: Any, url: str, headers: dict[str, str],
+               timeout: float, limit: int = 262144) -> str:
+    """读一小段文本（播放列表）。
+
+    必须用 stream=True + 上限：直接 `resp.text` 对**直播流**（FLV）会一直读到
+    连接断开为止——虎牙的 FLV 是无限的，于是整个解析卡在这里直到 75 秒超时
+    （就是日志里的「解析超时（75 秒没有结果）」）。
+    """
+    with sess.get(url, headers=headers, timeout=timeout, stream=True) as resp:
+        if resp.status_code >= 400:
+            return ""
+        buf = bytearray()
+        for chunk in resp.iter_content(8192):
+            buf.extend(chunk)
+            if len(buf) >= limit:
+                break
+        return buf.decode("utf-8", "ignore")
+
+
 def _alive(url: str, cookie: str = "", proxy: str = "", timeout: float = 6.0) -> bool:
     """探活：列表 200 之外，还要真读到一个分片的头几 KB。
 
@@ -598,26 +621,29 @@ def _alive(url: str, cookie: str = "", proxy: str = "", timeout: float = 6.0) ->
     headers = {"user-agent": _ANDROID_UA, "referer": HY_BASE}
     if cookie:
         headers["cookie"] = cookie
-    s = requests.Session()
-    s.proxies = _proxies(proxy)
+    sess = requests.Session()
+    sess.proxies = _proxies(proxy)
     try:
-        resp = s.get(url, headers=headers, timeout=timeout)
-        if resp.status_code >= 400 or not resp.text:
+        if not _is_playlist(url):
+            # FLV 直连没法「读列表」：只看它有没有立刻吐数据，绝不读整条流。
+            with sess.get(url, headers=headers, timeout=timeout, stream=True) as resp:
+                if resp.status_code >= 400:
+                    return False
+                for chunk in resp.iter_content(4096):
+                    return bool(chunk)
             return False
-        seg = _pick_segment(resp.text, url)
+        text = _read_text(sess, url, headers, timeout)
+        seg = _pick_segment(text, url)
         if not seg:
             return False
-        # 主列表跟出来的子列表再拿一次分片
-        if seg.lower().split("?")[0].endswith(".m3u8"):
-            sub = s.get(seg, headers=headers, timeout=timeout)
-            if sub.status_code >= 400 or not sub.text:
-                return False
-            seg = _pick_segment(sub.text, seg)
+        if _is_playlist(seg):  # 主列表跟到子列表
+            text = _read_text(sess, seg, headers, timeout)
+            seg = _pick_segment(text, seg)
             if not seg:
                 return False
         probe_headers = dict(headers)
         probe_headers["range"] = "bytes=0-65535"
-        with s.get(seg, headers=probe_headers, timeout=timeout, stream=True) as head:
+        with sess.get(seg, headers=probe_headers, timeout=timeout, stream=True) as head:
             if head.status_code not in (200, 206):
                 return False
             for chunk in head.iter_content(4096):
@@ -627,7 +653,7 @@ def _alive(url: str, cookie: str = "", proxy: str = "", timeout: float = 6.0) ->
         return False
     finally:
         with contextlib.suppress(Exception):
-            s.close()
+            sess.close()
 
 
 # --------------------------------------------------------------------------- 对外接口
