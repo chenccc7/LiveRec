@@ -1,49 +1,48 @@
-# 第三方组件与许可
+# NOTICE — 第三方组件与协议参考
 
-本项目自身的代码按 MIT 协议使用。仓库只托管源码与文本，不托管任何二进制；但 **Release 里的免安装压缩包**（`LiveRec-vX.Y.Z-win64.zip`）把下列组件一并打进去了，分发或再分发这个压缩包时请注意各自的许可。
+LiveRec 控制台（下称「本项目」）自身源码按 MIT 协议发布。本文件列出：
 
-## 一、随发布压缩包分发的二进制
+1. 随发布压缩包一起分发的第三方组件；
+2. 本项目在实现协议解析时参考过的开源项目；
+3. 本仓库明确不包含的内容。
 
-| 组件 | 用途 | 许可 | 说明 |
+---
+
+## 一、随包分发的第三方组件
+
+发布包 `LiveRec-v*-win64.zip` / `dist\LiveRec\` 里就这些外部组件：
+
+| 组件 | 版本 / 位置 | 许可 | 在本项目里做什么 |
 | --- | --- | --- | --- |
-| [FFmpeg](https://ffmpeg.org/) 9.0.2（gyan.dev essentials build） | 录制、转封装、切段与合并（`_internal\bin\ffmpeg.exe`，约 100 MB） | **GPL v3**（该构建启用 `--enable-gpl --enable-version3`，含 libx264 / libx265 / libxvid 等 GPL 组件） | 许可文本：<https://ffmpeg.org/legal.html>；源码：<https://ffmpeg.org/download.html>（构建配置与 gyan.dev essentials 一致）。再分发时请保留本声明并附上 FFmpeg 的许可文本与源码获取方式 |
-| Python 运行时（CPython 3.13） | 运行程序（`_internal\` 内的解释器与标准库） | PSF License 2.0 | 由 PyInstaller 打包进 `_internal\` |
-| [PyInstaller](https://pyinstaller.org/) bootloader | 启动 `LiveRec.exe` | GPL v2 **with Bootloader Exception** | Bootloader 例外条款明确允许用它打包专有/其他许可的程序，不传染本项目代码 |
-| [V8](https://v8.dev/)（经 [py-mini-racer](https://github.com/bpcreech/PyMiniRacer) 0.6.0 内嵌） | 执行抖音弹幕签名脚本 `liverec/danmaku/assets/sign.js` | V8: BSD-3-Clause；py-mini-racer: MIT | 仅本地执行，不联网 |
+| **FFmpeg** | `_internal\bin\ffmpeg.exe`（GPL 版，含 libx264） | GPL v2 / LGPL v3（以所附副本为准） | 拉流录制、按「单段时长」切成品文件（`-f segment`）、转封装与音频提取（mkv/mp4/mp3/m4a）。**只调用命令行，不做链接** |
+| **CPython 运行时** | `_internal` 下的 `python3*.dll` 等 | PSF License | 运行本项目代码 |
+| **PyInstaller bootloader** | `LiveRec.exe` 与 `_internal` 中的引导代码 | GPL v2（附例外条款，允许分发闭源程序） | 把 Python 程序打成 Windows 可执行文件 |
+| **V8（py-mini-racer）** | `_internal\py_mini_racer\mini_racer.dll` | MIT / BSD | 执行 `liverec\danmaku\assets\sign.js`（抖音弹幕签名）。只在用户开启抖音弹幕时用到 |
 
-> 说明：本项目的代码（MIT）以**独立进程**方式调用 `ffmpeg.exe`（`subprocess`），属于「聚合分发」而非链接，因此本项目自身的许可不因 GPL 的 FFmpeg 而改变；FFmpeg 本身仍按 GPL v3 分发，需按 GPL 提供对应源码。
+其余 Python 依赖（FastAPI、uvicorn、httpx、requests、websockets、loguru、brotli、protobuf 等）只以**字节码形式**打进包内，各自按其原许可使用。
 
-## 二、随包分发的纯 Python 依赖
+## 二、协议与接口参考
 
-这些以 `.pyc`/`.pyd` 形式进 `_internal\`，许可证均为宽松许可（MIT / BSD / Apache-2.0 / Unlicense），无需额外声明即可再分发：
+本项目的解析与弹幕实现是**按协议独立重写**的，没有复制粘贴下列项目的源码，但实现时的算法与字段取值参考了它们：
 
-- Web 服务：[fastapi](https://github.com/fastapi/fastapi)（MIT）、[uvicorn](https://github.com/encode/uvicorn)（BSD-3）、starlette（BSD-3）、pydantic（MIT）、python-multipart（Apache-2.0）
-- 网络：[requests](https://github.com/psf/requests)（Apache-2.0）、[httpx](https://github.com/encode/httpx)（BSD-3）、[websockets](https://github.com/python-websockets/websockets)（BSD-3）、brotli（MIT）、protobuf（BSD-3）
-- 解析：[yt-dlp](https://github.com/yt-dlp/yt-dlp)（Unlicense，本版本已不再使用）
-- 日志：[loguru](https://github.com/Delgan/loguru)（MIT）
-
-## 三、仓库内嵌的第三方脚本
-
-| 文件 | 来源 | 说明 |
+| 项目 | 许可 | 参考了什么 |
 | --- | --- | --- |
-| `liverec/danmaku/assets/sign.js` | [saermart/DouyinLiveWebFetcher](https://github.com/saermart/DouyinLiveWebFetcher) | 抖音 webmssdk 构建产物，用于生成弹幕 WSS 签名；来源已注明，许可以上游仓库为准 |
+| [ihmily/DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder) | MIT | 抖音 `webcast/room/web/enter` 取流链路与签名思路、B站 `getRoomPlayInfo` 取流、斗鱼 `getEncryption` + `getH5PlayV1`、`URL_config.ini` 的配置风格 |
+| [xfgryujk/blivedm](https://github.com/xfgryujk/blivedm) | MIT | B站弹幕 WebSocket 的包头格式与 `getDanmuInfo` 鉴权流程 |
+| [wbt5/real-url](https://github.com/wbt5/real-url) | MIT | 各平台房间号解析与链接形态 |
 
-## 四、参考过的实现（未直接引用代码）
+抖音的 `douyin_pb2.py` 由项目内 `douyin.proto` 用 `grpcio-tools` 重新生成；`.proto` 是按公开的推送格式整理，不包含任何平台源码。
 
-- [ihmily/DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder)（MIT）：项目早期的平台解析思路参考。**当前版本已移除对其 `core/` 的依赖**，仓库与分发包中均不含它的代码。
-- [xfgryujk/blivedm](https://github.com/xfgryujk/blivedm)（MIT）：B 站弹幕协议（buvid3 + wbi 签名）参考。
-- [wbt5/real-url](https://github.com/wbt5/real-url)（MIT）：斗鱼取流思路参考。
+## 三、本仓库不包含
 
-## 五、仅开发期使用（不随分发包）
+- 任何平台账号、密码或 Cookie。`data\config\config.ini` 里的 Cookie 由使用者自己填写，仓库与发布包里对应的字段一律为空。
+- 任何直播间录像、弹幕记录或截图（`docs\` 下的界面截图由本项目作者在自己的机器上录制，内容为公开的直播画面）。
+- 任何已构建的二进制产物。`dist\`、`build\`、`data\`、`*.zip`、`*.exe` 都在 `.gitignore` 里，发布包只通过 GitHub Releases 提供。
+- 虎牙相关的任何代码。v0.4.0 起虎牙取流、弹幕与分片合并实现已整体移除，本仓库不再包含该平台的实现或参考代码。
 
-- [Pillow](https://python-pillow.org/)（MIT-CMU）：只用来生成 `bin/liverec.ico`。
-- grpcio-tools（Apache-2.0）：只在改动 `douyin.proto` 后重新生成 `douyin_pb2.py` 时需要。
+## 四、许可与声明
 
-## 六、仓库里有没有二进制
-
-- `bin\ffmpeg.exe`：**不在仓库里**（`.gitignore` 忽略 `bin/*.exe`）。需要时用 `tools\fetch_ffmpeg.ps1` 下载到 `bin\`，打包时会打进压缩包。
-- `bin\liverec.ico`：在仓库里（程序图标，随 `LiveRec.spec` 打进 exe）。
-
-## 免责声明
-
-本工具仅用于个人学习与备份自己有权观看的直播内容。请遵守各直播平台的服务条款与当地法律，不要用于转载、二次分发或任何商业用途。录制内容的版权归原作者所有。
+- 本项目代码：MIT。
+- 随包的 FFmpeg 是 **GPL** 构建，若你把本项目打包再分发，需要一并向接收者提供 FFmpeg 的对应源码（可以从 https://ffmpeg.org/ 取与你所分发版本一致的源码，或使用 LGPL 构建替换 `_internal\bin\ffmpeg.exe`）。
+- 本项目仅供个人学习与备份使用。录制内容的版权归原主播/平台所有，下载或再分发录像前请自行确认授权，并遵守各平台用户协议。
+- 使用本程序造成的任何账号风险、数据丢失或法律纠纷，由使用者自行承担。
