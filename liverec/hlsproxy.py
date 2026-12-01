@@ -74,6 +74,31 @@ def mark_served(key: str, uri: str) -> None:
             bucket.pop(next(iter(bucket)), None)
 
 
+_INTERRUPTED: dict[str, float] = {}
+_INTERRUPTED_LOCK = threading.Lock()
+_INTERRUPTED_TTL = 600.0
+
+
+def mark_interrupted(key: str) -> None:
+    """记下「这个房间刚刚有一片没下完整」，重连后要把它补回来。"""
+    if not key:
+        return
+    now = time.time()
+    with _INTERRUPTED_LOCK:
+        _INTERRUPTED[key] = now
+        for name, ts in list(_INTERRUPTED.items()):
+            if now - ts > _INTERRUPTED_TTL:
+                _INTERRUPTED.pop(name, None)
+
+
+def interrupted_recent(key: str, within: float = 60.0) -> bool:
+    if not key:
+        return False
+    with _INTERRUPTED_LOCK:
+        ts = _INTERRUPTED.get(key) or 0.0
+    return bool(ts) and (time.time() - ts) <= within
+
+
 def served_count(key: str) -> int:
     """已经转发出去多少个分片（调试/自检用）。"""
     return len(_SERVED.get(key, {}) or {})
@@ -372,14 +397,25 @@ class _Handler(BaseHTTPRequestHandler):
         if length:
             self.send_header("Content-Length", length)
         self.end_headers()
+        sent = 0
+        broken = False
         try:
             for chunk in resp.iter_content(65536):
                 if chunk:
                     self.wfile.write(chunk)
-        except Exception:  # noqa: BLE001 客户端断开时静默
-            pass
+                    sent += len(chunk)
+        except Exception:  # noqa: BLE001 客户端断开（ffmpeg 被杀）时静默
+            broken = True
         finally:
             resp.close()
+        expect = int(length or 0)
+        # 客户端中途断开 = 这一片没真正落进 ffmpeg（虎牙分片多为 chunked，没有
+        # Content-Length 可对账，所以「写盘报错」才是可靠信号）。
+        if broken or (expect and sent < expect * 0.98):
+            # 没转发完（ffmpeg 被杀 / 连接断了）：这一片不能算「已下载」，
+            # 否则重连时会被跳过、尾巴永远补不回来。
+            mark_interrupted(getattr(state, "key", ""))
+            return
         # 分片完整转发给 ffmpeg 了：记下来，下一轮播放列表不要再给它
         mark_served(getattr(state, "key", ""), target)
 

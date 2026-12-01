@@ -979,6 +979,32 @@ class RecordTask:
         with contextlib.suppress(Exception):
             resolver.rotate_route(self.url)
 
+    def _drop_partial_tail(self) -> None:
+        """中断时最后写出的那个分片是残缺的：删掉，重连时会重新下完整的一片。"""
+        if not (self._shard_mode and self._tmp_dir):
+            return
+        try:
+            from . import hlsproxy as _hlsproxy
+
+            if not _hlsproxy.interrupted_recent(self.url):
+                return
+            files = self._shard_files(self._tmp_dir, self._files_prefix, min_size=0)
+            if not files:
+                return
+            tail = files[-1]
+            dur = self._shard_duration(tail)
+            # 只有「明显短于常规分片」的才算被截断；否则删的是完整分片，反而丢内容。
+            ref = max(self._shard_dur.values() or [0.0])
+            if ref and dur >= ref * 0.9:
+                return
+            name = os.path.basename(tail)
+            os.remove(tail)
+            self._shard_dur.pop(name, None)
+            log("INFO", f"{self.anchor or self.url} 上一个分片没下完整（{dur:.1f} 秒），"
+                        f"已丢掉，重连后补下这一片")
+        except Exception as exc:  # noqa: BLE001 清理失败不影响录制
+            log("WARN", f"丢弃残缺分片失败：{exc}")
+
     async def _huya_on_air(self) -> bool | None:
         """问一次虎牙接口：主播此刻是否在播；查不到（网络/风控）返回 None。"""
         try:
@@ -1010,6 +1036,9 @@ class RecordTask:
         healthy = (chunk >= _MIN_CHUNK_BYTES and spent >= _MIN_CHUNK_SECONDS and not stalled)
         failed = not healthy
         self._last_chunk_ok = healthy
+        # 上一次读分片读到一半被打断：最后那个分片尾部是残缺的，丢掉它，
+        # 重连会从这一片重新下完整的 —— 既不缺口，也不重复。
+        self._drop_partial_tail()
 
         if chunk > 0:
             # 这一段确实录到东西：记一段账，卡片保持「录制中」，下一轮重新解析接着录。
