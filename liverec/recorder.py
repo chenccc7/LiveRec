@@ -176,6 +176,9 @@ class RecordTask:
         self._session_prefix = ""
         self._tmp_dir = ""
         self._part_seq = 0
+        self._seam_names: set[str] = set()
+        self._seam_pending = False
+        self._seam_min_index = 0
         # 合并分片要串行：录制循环的定期 flush 和收尾线程可能同时跑
         self._shard_lock = threading.Lock()
         self._shard_dur: dict[str, float] = {}
@@ -318,6 +321,9 @@ class RecordTask:
         self._session_prefix = ""
         self._tmp_dir = ""
         self._part_seq = 0
+        self._seam_names: set[str] = set()
+        self._seam_pending = False
+        self._seam_min_index = 0
         self._shard_lock = threading.Lock()
         self._shard_dur = {}
         self.next_check_at = 0.0
@@ -674,6 +680,9 @@ class RecordTask:
             if shard_mode:
                 self._session_prefix = prefix
                 self._part_seq = 0
+                self._seam_names.clear()
+                self._seam_pending = False
+                self._seam_min_index = 0
                 self._shard_dur = {}
                 self._batch_reset()
         self._files_prefix = prefix
@@ -708,6 +717,10 @@ class RecordTask:
             # 续段时序号从已有最大分片 +1 开始，不然新起的 ffmpeg 会从 000
             # 重新编号，把上一段录好的分片覆盖掉。
             seg_start = self._max_shard_index(self._tmp_dir, prefix) + 1
+            if self.size > 0:
+                # 新连接：从 seg_start 开始的分片属于「接缝以后」，合并时要裁掉重叠部分。
+                self._seam_pending = True
+                self._seam_min_index = seg_start
 
         def make_pattern(index: int) -> str:
             # 每条候选线路用独立文件名：否则后一条线路重开会把前一条已录的数据覆盖掉，
@@ -995,8 +1008,7 @@ class RecordTask:
             broken_at = _hlsproxy.last_interrupt_at(self.url)
             mtime = os.stat(tail).st_mtime
             # 精确定位：中断发生时「正在写」的那个分片，它的修改时间必然贴着中断时刻；
-            # 上一个已写完的分片要早大约一个分片的时长。这样就不用靠「时长偏短」猜，
-            # 也不会把完整分片误删。
+            # 上一个已写完的分片要早大约一个分片的时长。
             if broken_at and mtime < broken_at - 2.5:
                 return
             dur = self._shard_duration(tail)
@@ -1334,6 +1346,11 @@ class RecordTask:
                 # 同一段直播内容两次封装的字节并不相同，所以不能靠它去重。
                 # 真正的去重在 HLS 中转那一层按「上游分片」做（见 liverec/hlsproxy.py）。
                 digest = _md5_of(path)
+                if self._seam_pending:
+                    matched = re.search(r"_(\d{4})\.(ts|flv|mkv|mp4)$", name)
+                    if matched and int(matched.group(1)) >= self._seam_min_index:
+                        self._seam_names.add(name)
+                        self._seam_pending = False
                 rows.append((name, size, self._shard_duration(path), digest))
                 names.add(name)
             if rows:
@@ -1366,7 +1383,13 @@ class RecordTask:
             self._dm_switch_part(self._part_seq + 1)
             merged = False
             try:
-                ok, msg = concat.merge_parts(group, staged)
+                merge_list, trimmed = self._prepare_seam(group, rows)
+                try:
+                    ok, msg = concat.merge_parts(merge_list, staged)
+                finally:
+                    for extra in trimmed:
+                        with contextlib.suppress(OSError):
+                            os.remove(extra)
                 if not ok:
                     log("WARN", f"{self.anchor or self.url} 分片合并失败（分片已保留）：{msg}")
                     return
@@ -1400,6 +1423,40 @@ class RecordTask:
             self._batch_reset()
             if not force:
                 break
+    def _prepare_seam(self, group: list[str], rows: list[tuple]) -> tuple[list[str], list[str]]:
+        """把「接缝分片」开头重复的部分物理裁掉，返回 (用于合并的列表, 待清理的临时文件)。
+
+        为什么不用 concat 的 inpoint：它只能在 TS 包边界上跳，实测裁完仍剩 1~2 秒重复。
+        先裁成临时文件再拼，代价是每个接缝多一次「分片大小」的拷贝（几 MB），换来零重复。
+        """
+        if not self._seam_names or len(group) < 2:
+            return list(group), []
+        durations = {str(r[0]): float(r[2] or 0.0) for r in rows}
+        merge_list = list(group)
+        trimmed: list[str] = []
+        for index in range(1, len(group)):
+            name = os.path.basename(group[index])
+            if name not in self._seam_names:
+                continue
+            if durations.get(name, 0.0) <= 1.0:
+                continue
+            try:
+                skip = concat.seam_skip(group[index - 1], group[index])
+            except Exception as exc:  # noqa: BLE001 - 比对失败就当没重叠
+                log("WARN", f"{self.anchor or self.url} 接缝比对失败（按不裁处理）：{exc}")
+                continue
+            if skip <= 0.3:
+                continue
+            cut = concat.trim_head(group[index], skip)
+            if not cut or cut == group[index]:
+                log("WARN", f"{self.anchor or self.url} 接缝 {name} 裁剪失败（按不裁处理）")
+                continue
+            merge_list[index] = cut
+            trimmed.append(cut)
+            log("INFO", f"{self.anchor or self.url} 接缝 {name} 与上一段重叠约 "
+                        f"{skip:.1f} 秒，已裁掉再合并")
+        return merge_list, trimmed
+
     def _publish_part(self, staged: str, name: str) -> str:
         """把临时目录里的 TS 成品按用户选的容器转一次，再挪进保存目录。
 
