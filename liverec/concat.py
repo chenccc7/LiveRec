@@ -54,124 +54,6 @@ def _run(cmd: list[str], timeout: float = 3600.0) -> tuple[int, str]:
     return res.returncode, (res.stderr or "").strip()
 
 
-
-def _run_out(cmd: list[str], timeout: float = 120.0) -> tuple[int, str]:
-    """跑一个命令并拿回 stdout（framemd5 这类输出走 stdout 的要用它）。"""
-    try:
-        res = subprocess.run(
-            cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except Exception as exc:  # noqa: BLE001
-        return -1, f"{type(exc).__name__}: {exc}"
-    return res.returncode, (res.stdout or "")
-
-
-def keyframe_frames(path: str, start: float | None = None,
-                    duration: float | None = None) -> list[tuple[float, str]]:
-    """取关键帧的 (窗口内秒数, 解码指纹)，用来精确算两段画面重叠了多少秒。
-
-    只解关键帧（GOP 通常 2 秒，20 秒窗口只有 7~10 张），一张 1080p 关键帧
-    解码在十几毫秒量级，所以整次比对是亚秒级。
-    """
-    if not os.path.isfile(path):
-        return []
-    cmd = [_ffmpeg(), "-hide_banner", "-loglevel", "error"]
-    if start is not None and start > 0:
-        cmd += ["-ss", f"{start:.3f}"]
-    if duration is not None and duration > 0:
-        cmd += ["-t", f"{duration:.3f}"]
-    cmd += ["-skip_frame", "nokey", "-i", path, "-map", "0:v:0", "-f", "framemd5", "-"]
-    code, out = _run_out(cmd, timeout=120.0)
-    if code != 0 or not out:
-        return []
-    scale = 1.0
-    frames: list[tuple[float, str]] = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if line.startswith("#tb"):
-            # "#tb 0: 1/1000" → 时间基，pts * 1/1000 秒
-            with contextlib.suppress(Exception):
-                frac = line.split(":", 1)[1].strip()
-                num, den = frac.split("/")
-                scale = float(num) / float(den)
-            continue
-        if line.startswith("#"):
-            continue
-        fields = [f.strip() for f in line.split(",")]
-        if len(fields) < 6:
-            continue
-        with contextlib.suppress(Exception):
-            pts = int(fields[2]) * scale
-            frames.append((pts, fields[-1]))
-    return frames
-
-
-def keyframe_hashes(path: str, start: float | None = None,
-                    duration: float | None = None) -> list[str]:
-    """取一段视频里「关键帧」的解码指纹，用来判断两段画面是否重叠。
-
-    只解关键帧（GOP 通常 2 秒，20 秒窗口只有 7~10 张），一张 1080p 关键帧
-    解码在十几毫秒量级，所以整次比对是亚秒级——比全帧解码快两个数量级。
-    """
-    return [h for _, h in keyframe_frames(path, start=start, duration=duration)]
-
-
-def seam_skip(prev: str, cur: str, window: float = 20.0) -> float:
-    """新连接的开头有多少秒与上一段结尾重复（落在帧上才算数）。
-
-    返回 0 表示没检测到重叠（不做裁剪）；返回值已夹在「本段时长的 90%」以内。
-    """
-    prev_dur = probe_duration(prev)
-    cur_dur = probe_duration(cur)
-    if prev_dur <= 1.0 or cur_dur <= 1.0:
-        return 0.0
-    span = min(window, cur_dur)
-    window_start = max(0.0, prev_dur - window)
-    tail = keyframe_frames(prev, start=window_start, duration=window)
-    head = keyframe_frames(cur, start=0.0, duration=span)
-    if len(tail) < 2 or len(head) < 2:
-        return 0.0
-    tail_hashes = [h for _, h in tail]
-    head_hashes = [h for _, h in head]
-    matched = 0
-    for size in range(1, min(len(tail_hashes), len(head_hashes)) + 1):
-        if head_hashes[:size] == tail_hashes[-size:]:
-            matched = size
-    if matched < 2:
-        return 0.0
-    # 第一张对上的帧在上一段里的绝对时刻：从这一刻到上一段结尾，都是这次会重播的内容
-    first = tail[len(tail) - matched]
-    overlap = prev_dur - (window_start + float(first[0]))
-    if overlap < 0.5:
-        return 0.0
-    return min(overlap, cur_dur * 0.9)
-
-
-def trim_head(path: str, seconds: float) -> str | None:
-    """把文件开头 seconds 秒裁掉，返回临时文件名（失败返回 None）。
-
-    用 -ss + -c copy 在关键帧上切，最多多丢一个 GOP（约 1 秒），但不会留下重复帧；
-    实测比 concat 的 inpoint 准（inpoint 只能在包边界上跳，会剩 1~2 秒）。
-    """
-    if not os.path.isfile(path) or seconds <= 0.05:
-        return path
-    base, ext = os.path.splitext(path)
-    out = f"{base}_seam{ext}"
-    code, err = _run([
-        _ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
-        "-ss", f"{seconds:.3f}", "-i", path, "-c", "copy", "-f", "mpegts", out,
-    ], timeout=600)
-    if code == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
-        return out
-    with contextlib.suppress(OSError):
-        os.remove(out)
-    if err:
-        log("WARN", f"接缝裁剪失败：{err.splitlines()[-1] if err.splitlines() else err}")
-    return None
-
 def probe_duration(path: str) -> float:
     """用 ffmpeg -i 的输出抓时长（秒），拿不到返回 0。"""
     if not os.path.isfile(path):
@@ -221,10 +103,7 @@ def _write_list(items: list[str], list_path: str,
     """
     with open(list_path, "w", encoding="utf-8", newline="\n") as handle:
         for index, item in enumerate(items):
-            # 必须写绝对路径：concat 分离器解析相对路径时是以「列表文件所在目录」为基准，
-            # 而列表本身在临时目录里，相对路径会变成 <临时目录>/<相对路径> 打不开。
-            full = os.path.abspath(item)
-            handle.write("file '" + full.replace("'", "'\\''") + "'\n")
+            handle.write("file '" + item.replace("'", "'\\''") + "'\n")
             skip = 0.0
             if inpoints and index < len(inpoints):
                 skip = float(inpoints[index] or 0.0)
