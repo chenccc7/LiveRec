@@ -40,8 +40,8 @@ const FORMATS = [
   ['mkv', 'MKV（多轨，兼容好）'],
   ['flv', 'FLV（原始封装）'],
   ['mp4', 'MP4（分片写入）'],
-  ['mp3音频', 'MP3 音频'],
-  ['m4a音频', 'M4A 音频']
+  ['mp3', 'MP3 音频'],
+  ['m4a', 'M4A 音频']
 ];
 const DM_TEXT = {
   on: '同步中', off: '未开启',
@@ -1067,9 +1067,20 @@ function openAdd(room) {
     if (hint) hint.textContent = '粘贴分享链接即可，平台与主播自动识别';
     if (footBtn) footBtn.textContent = '保存并开始';
   }
-  if (selects[1] && S.settings.saveFormat) selects[1].value = S.settings.saveFormat;
+  if (selects[1]) {
+    selects[1].value = (room && room.saveFormat) || S.settings.saveFormat || 'flv';
+  }
   const segSel = segSelect();
-  if (segSel) segSel.value = (room && room.splitMode) || 'default';
+  if (segSel) {
+    // 房间自己存了 off/custom；老数据里的 default 按「跟全局一致」显示
+    let mode = String((room && room.splitMode) || 'custom').toLowerCase();
+    if (mode === 'default') mode = S.settings.splitEnabled ? 'custom' : 'off';
+    segSel.value = mode;
+    const num = $('input', segInputBox());
+    if (num && !num.value) {
+      num.value = String((room && room.splitSeconds) || S.settings.splitSeconds || 1800);
+    }
+  }
   syncSegInput(room);
 
   syncModalToggles();
@@ -1211,20 +1222,18 @@ if (saveBtn) {
     const oldText = saveBtn.textContent;
     saveBtn.textContent = '保存中…';
     try {
-      if (saveFormat && saveFormat !== S.settings.saveFormat) {
-        await api('/api/settings', { method: 'POST', body: { saveFormat } });
-        S.settings.saveFormat = saveFormat;
-      }
+      // 保存格式/分段是房间自己的属性，只写进这个房间，不碰全局设置
       if (S.editing) {
         await api(`/api/rooms/${S.editing.id}`, {
           method: 'PATCH',
-          body: { url, quality, qualityActual, danmaku: S.pendingDanmaku, splitMode, splitSeconds }
+          body: { url, quality, qualityActual, saveFormat, danmaku: S.pendingDanmaku,
+                  splitMode, splitSeconds }
         });
       } else {
         await api('/api/rooms', {
           method: 'POST',
-          body: { url, quality, qualityActual, danmaku: S.pendingDanmaku, start: true,
-                  anchor: '', splitMode, splitSeconds }
+          body: { url, quality, qualityActual, saveFormat, danmaku: S.pendingDanmaku,
+                  start: true, anchor: '', splitMode, splitSeconds }
         });
       }
       closeMask();

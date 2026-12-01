@@ -481,7 +481,14 @@
         <div class="fld">
           <label>保存格式</label>
           <div class="sel">
-            <select><option>TS（边录边写，最稳）</option><option>MKV</option><option>FLV</option><option>MP4</option><option>MP3 音频</option></select>
+            <select>
+              <option value="flv">FLV（原始封装）</option>
+              <option value="ts">TS（边录边写，最稳）</option>
+              <option value="mkv">MKV（多轨，兼容好）</option>
+              <option value="mp4">MP4（分片写入）</option>
+              <option value="mp3">MP3 音频</option>
+              <option value="m4a">M4A 音频</option>
+            </select>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 9.5l6 6 6-6"/></svg>
           </div>
         </div>
@@ -491,16 +498,15 @@
         <span>分段录制</span>
         <div class="sel">
           <select data-opt="split">
-            <option value="default">默认（跟随全局配置）</option>
+            <option value="custom">分段</option>
             <option value="off">不分段</option>
-            <option value="custom">自定义分段时长</option>
           </select>
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 9.5l6 6 6-6"/></svg>
         </div>
       </div>
       <div class="optrow seginp" style="display:none">
         <span>分段时长</span>
-        <input type="number" min="60" step="60" placeholder="秒，例如 1800">
+        <input type="number" min="10" step="10" placeholder="秒，例如 1800">
         <span class="desc">最少 10 秒（测试用）</span>
       </div>
       <div class="optrow">

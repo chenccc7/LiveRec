@@ -132,6 +132,8 @@ class Config:
 
     def save_format(self) -> str:
         fmt = (self.raw(SEC_REC, K_FORMAT, "flv") or "flv").strip().lower()
+        # 历史配置里写的是「mp3音频 / m4a音频」，对内统一成 mp3 / m4a
+        fmt = {"mp3音频": "mp3", "m4a音频": "m4a"}.get(fmt, fmt)
         return fmt if fmt in FORMATS else "flv"
 
     def split_enabled(self) -> bool:
@@ -349,13 +351,30 @@ def parse_url_config(path: str | None = None) -> list[dict[str, Any]]:
             parts = [p.strip() for p in line.split(",")]
             if len(parts) < 2:
                 continue
-            quality, url = parts[0], parts[1]
+            opts, url = parts[0], parts[1]
             anchor = parts[2] if len(parts) > 2 else ""
             if anchor.startswith("主播:"):
                 anchor = anchor[3:].strip()
             if not url.startswith("http"):
                 continue
-            out.append({"quality": quality, "url": url, "anchor": anchor, "enabled": enabled})
+            # 第一列是「画质|保存格式|分段秒数」，后两项可省略（老文件只有画质）。
+            pieces = [x.strip() for x in opts.split("|")]
+            quality = pieces[0] if pieces else ""
+            fmt = pieces[1].lower() if len(pieces) > 1 else ""
+            secs = 0
+            if len(pieces) > 2:
+                try:
+                    secs = int(float(pieces[2] or 0))
+                except ValueError:
+                    secs = 0
+            out.append({
+                "quality": quality,
+                "saveFormat": fmt,
+                "splitSeconds": secs,
+                "url": url,
+                "anchor": anchor,
+                "enabled": enabled,
+            })
     return out
 
 
@@ -395,11 +414,20 @@ def effective_quality(room: dict[str, Any]) -> str:
 
 def write_url_config(rooms: list[dict[str, Any]], path: str | None = None) -> None:
     target = path or os.path.join(paths.config_dir(), "URL_config.ini")
-    lines = ["# 由 LiveRec 控制台维护；格式：画质,URL,主播: 名字（行首 # 为停用）"]
+    lines = [
+        "# 由 LiveRec 控制台维护；格式：画质|保存格式|分段秒数,URL,主播: 名字（行首 # 为停用）",
+        "# 后两项可省略：保存格式留空即用 flv，分段秒数 0 表示不分段；老文件只写画质也能读。",
+    ]
     for room in rooms:
         anchor = (room.get("anchor") or "").strip()
         quality = effective_quality(room)
-        body = f"{quality},{room.get('url')},主播: {anchor}"
+        fmt = str(room.get("saveFormat") or "").strip().lower()
+        fmt = {"mp3音频": "mp3", "m4a音频": "m4a"}.get(fmt, fmt)
+        secs = int(room.get("splitSeconds") or 0)
+        opts = quality
+        if fmt or secs:
+            opts = f"{quality}|{fmt}|{secs}"
+        body = f"{opts},{room.get('url')},主播: {anchor}"
         lines.append(("" if room.get("enabled", True) else "#") + body)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "w", encoding="utf-8") as fh:

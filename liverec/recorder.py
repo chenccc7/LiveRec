@@ -81,7 +81,8 @@ class RecordTask:
 
     def __init__(self, room_id: str, url: str, quality: str, cfg,
                  on_update: Callable[[dict], None], danmaku: bool = True,
-                 split_mode: str = "default", split_seconds: int = 0):
+                 split_mode: str = "default", split_seconds: int = 0,
+                 save_format: str = ""):
         self.room_id = room_id
         self.url = url
         self.quality = quality
@@ -94,6 +95,8 @@ class RecordTask:
         # custom=用房间自己填的时长（最少 10 秒）
         self.split_mode = (split_mode or "default").lower()
         self.split_seconds_override = int(split_seconds or 0)
+        # 保存格式是房间自己的属性：加直播间时从全局设置抄一份快照，之后改全局不影响它。
+        self.save_format = str(save_format or "").strip().lower()
         self._split_time = 0
 
         self.status = "idle"          # idle|waiting|recording|stopped|error
@@ -432,15 +435,17 @@ class RecordTask:
         log("ERROR", f"{self.anchor or self.url} 解析失败：{self.error}")
 
     def _split_config(self) -> tuple[bool, int]:
-        """房间级分段策略：default 跟随全局，off 不分段，custom 用房间自填时长。"""
+        """房间级分段策略：off 不分段，custom 用房间自填时长。
+
+        「default（跟随全局）」只在新加直播间那一刻用来抄全局快照，进到这里时
+        已经被换成了 off/custom，所以录制过程中不再受全局设置影响。
+        """
         cfg = self.cfg
         mode = (getattr(self, "split_mode", "default") or "default").lower()
+        secs = int(getattr(self, "split_seconds_override", 0) or 0)
         if mode == "off":
-            return False, cfg.split_seconds()
-        if mode == "custom":
-            secs = int(getattr(self, "split_seconds_override", 0) or 0) or cfg.split_seconds()
-            return True, max(10, min(secs, 12 * 3600))
-        return cfg.split_enabled(), cfg.split_seconds()
+            return False, secs or cfg.split_seconds()
+        return True, max(10, min(secs or cfg.split_seconds(), 12 * 3600))
 
     # ---------- 单次录制 ----------
     async def _record_once(self, stream_url: str, lines: list[str] | None = None) -> None:
@@ -448,7 +453,7 @@ class RecordTask:
         self._no_data = False
         # 注意：这里不清 _no_data_streak。它记的是「连续几次尝试都没拿到数据」，
         # 每次尝试都清零的话「连续 2 次才回等待开播」永远不会成立。
-        fmt = cfg.save_format()
+        fmt = getattr(self, "save_format", "") or cfg.save_format()
         split, split_time = self._split_config()
         self._split_time = split_time
         anchor = safe_name(self.anchor, self.platform)

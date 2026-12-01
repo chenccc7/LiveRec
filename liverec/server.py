@@ -18,7 +18,7 @@ from .config import Config
 from .logbook import LOG, FileSink, log
 from .manager import Manager, sleep_forever
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 FILE_SINK = FileSink()
 LOG.subscribe(FILE_SINK.write)
 
@@ -61,6 +61,7 @@ class StartBody(BaseModel):
     start: bool = True
     splitMode: str | None = None
     splitSeconds: int | None = None
+    saveFormat: str | None = None
 
 
 class PatchBody(BaseModel):
@@ -68,6 +69,7 @@ class PatchBody(BaseModel):
     qualityActual: str | None = None
     splitMode: str | None = None
     splitSeconds: int | None = None
+    saveFormat: str | None = None
     danmaku: bool | None = None
     enabled: bool | None = None
     anchor: str | None = None
@@ -340,6 +342,7 @@ async def api_add_room(body: StartBody):
         room = manager.add(body.url, body.quality, body.danmaku, body.anchor,
                            split_mode=body.splitMode or "default",
                            split_seconds=body.splitSeconds or 0,
+                           save_format=body.saveFormat or "",
                            quality_actual=body.qualityActual or "")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -378,6 +381,8 @@ async def api_patch_room(rid: str, body: PatchBody):
     split_changed = (
         (body.splitMode is not None and str(body.splitMode) != before_split[0])
         or (body.splitSeconds is not None and int(body.splitSeconds) != before_split[1])
+        or (body.saveFormat is not None
+            and str(body.saveFormat or "").lower() != str(before_meta.get("saveFormat") or "").lower())
     )
     if url_changed:
         # 地址变了：清掉旧主播名，重建任务，让新地址真正生效

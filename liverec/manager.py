@@ -59,6 +59,9 @@ class Manager:
                     "id": uuid.uuid4().hex[:10],
                     "url": item["url"],
                     "quality": item["quality"] or self.cfg.quality(),
+                    "saveFormat": item.get("saveFormat") or self.cfg.save_format(),
+                    "splitMode": "custom" if int(item.get("splitSeconds") or 0) > 0 else "off",
+                    "splitSeconds": int(item.get("splitSeconds") or 0) or self.cfg.split_seconds(),
                     "danmaku": True,
                     "enabled": item["enabled"],
                     "anchor": item["anchor"],
@@ -91,6 +94,15 @@ class Manager:
             room.setdefault("unattended", bool(self.unattended))
             room.setdefault("splitMode", "default")
             room.setdefault("splitSeconds", 0)
+            # 保存格式/分段时长是房间自己的属性：老房间没有就从当前全局抄一份快照，
+            # 之后改全局设置不再影响它；还挂着 default 的也一次性落成具体值。
+            room.setdefault("saveFormat", self.cfg.save_format())
+            if str(room.get("splitMode") or "").lower() == "default":
+                secs = int(room.get("splitSeconds") or 0)
+                if secs <= 0 and self.cfg.split_enabled():
+                    secs = self.cfg.split_seconds()
+                room["splitSeconds"] = secs
+                room["splitMode"] = "custom" if secs > 0 else "off"
             # 定时开启：epoch 秒，0 = 没设置。过期超过 10 分钟的直接丢掉，
             # 不然「定了 3 小时，机器关机两天后一开机就自己开录」会很意外。
             at = float(room.get("scheduledAt") or 0)
@@ -121,6 +133,8 @@ class Manager:
         try:
             write_url_config([
                 {"quality": r.get("quality"), "qualityActual": r.get("qualityActual"),
+                 "saveFormat": r.get("saveFormat"),
+                 "splitSeconds": r.get("splitSeconds") or 0,
                  "url": r.get("url"), "anchor": r.get("anchor"),
                  "enabled": r.get("enabled", True)}
                 for r in (self.meta[rid] for rid in self._order if rid in self.meta)
@@ -148,7 +162,8 @@ class Manager:
     # ---------- 房间 CRUD ----------
     def add(self, url: str, quality: str | None = None, danmaku: bool = True,
             anchor: str = "", split_mode: str = "default",
-            split_seconds: int = 0, quality_actual: str = "") -> dict[str, Any]:
+            split_seconds: int = 0, quality_actual: str = "",
+            save_format: str = "") -> dict[str, Any]:
         url = (url or "").strip()
         if not url:
             raise ValueError("直播间地址不能为空")
@@ -175,9 +190,14 @@ class Manager:
             "anchor": (anchor or "").strip() or _fallback_name(url, platform),
             "title": "",
             "createdAt": int(time.time() * 1000),
-            # 分段策略：default=跟随全局配置，off=不分段，custom=自定义时长
-            "splitMode": (split_mode or "default").lower(),
-            "splitSeconds": max(0, int(split_seconds or 0)),
+            # 保存格式与分段策略在这一刻从全局抄一份快照，之后改全局不影响这个房间
+            "saveFormat": (save_format or "").strip().lower() or self.cfg.save_format(),
+            "splitMode": (
+                "custom" if (int(split_seconds or 0) > 0 or (
+                    (split_mode or "default").lower() == "default" and self.cfg.split_enabled()))
+                else "off"
+            ),
+            "splitSeconds": max(0, int(split_seconds or 0)) or self.cfg.split_seconds(),
             # 实际解析到的画质（用户选原画、平台只给超清时就是「超清」），写进 URL_config.ini
             "qualityActual": (quality_actual or "").strip(),
             # 定时开启录制（epoch 秒，0 = 未设置）
@@ -196,7 +216,7 @@ class Manager:
             raise KeyError(rid)
         old_quality = str(room.get("quality") or "").strip()
         for key in ("quality", "danmaku", "enabled", "anchor", "url", "unattended",
-                    "splitMode", "splitSeconds", "qualityActual"):
+                    "splitMode", "splitSeconds", "qualityActual", "saveFormat"):
             if key in patch and patch[key] is not None:
                 room[key] = bool(patch[key]) if key == "unattended" else patch[key]
         # 换了画质：上一次解析出的「实际档位」就作废了，等这一轮录起来再回填。
@@ -209,6 +229,8 @@ class Manager:
                 task.quality = patch["quality"]
             if "danmaku" in patch:
                 task.danmaku_enabled = bool(patch["danmaku"])
+            if "saveFormat" in patch and patch["saveFormat"]:
+                task.save_format = str(patch["saveFormat"]).lower()
             if "splitMode" in patch and patch["splitMode"]:
                 task.split_mode = str(patch["splitMode"]).lower()
             if "splitSeconds" in patch:
@@ -262,6 +284,7 @@ class Manager:
             danmaku=bool(room.get("danmaku", True)),
             split_mode=str(room.get("splitMode") or "default"),
             split_seconds=int(room.get("splitSeconds") or 0),
+            save_format=str(room.get("saveFormat") or ""),
         )
         task.anchor = room.get("anchor") or ""
         task.danmaku_forward = self._on_danmaku
@@ -491,6 +514,7 @@ class Manager:
             snap["danmaku"] = bool(room.get("danmaku", True))
             snap["danmakuEnabled"] = bool(room.get("danmaku", True))
             snap["unattended"] = bool(room.get("unattended", bool(self.unattended)))
+            snap["saveFormat"] = str(room.get("saveFormat") or "")
             snap["splitMode"] = str(room.get("splitMode") or "default")
             snap["splitSeconds"] = int(room.get("splitSeconds") or 0)
             snap["scheduledAt"] = float(room.get("scheduledAt") or 0)
