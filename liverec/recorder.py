@@ -1672,7 +1672,10 @@ class RecordTask:
             # 起播点保持「倒数第 1 个分片」。多回退确实能把接缝那几秒补回来，
             # 但 ffmpeg 会把分片重新封装，字节和上一段不同，md5 挡不住这种重复，
             # 结果就是「补了缝但也把重复内容录进去」，所以这里不靠回退补缝。
-            cmd += ["-http_persistent", "0", "-live_start_index", "-1"]
+            # 起播点必须是「第一个还没下载过的分片」而不是最新分片：
+            # 中转层已经把转发过的分片摘掉了，列表开头就是「还差的那一片」，
+            # 从 -1（最新）起播会跳过重连期间漏掉的几片，接缝处就出现缺口。
+            cmd += ["-http_persistent", "0", "-live_start_index", "0"]
         else:
             cmd += [
                 "-reconnect_delay_max", "60", "-reconnect", "1", "-reconnect_streamed", "1",

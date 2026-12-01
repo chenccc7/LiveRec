@@ -155,6 +155,9 @@ class _State:
         self.url = url
         # 同一个房间跨多轮代理共享的「已转发分片」表的键（一般用房间 URL）
         self.key = key
+        # 只有「新连接的第一份播放列表」需要跳过已下载的分片（从第一片未下载的起播）。
+        # 之后的列表必须给完整窗口，否则只剩一两片，ffmpeg 会饿死并整体滞后。
+        self.trim_pending = True
         self.headers = headers
         self.timeout = timeout
         # 有些平台（虎牙）每次请求都要现算签名，播放列表每刷新一次就得重签一次
@@ -331,7 +334,12 @@ class _Handler(BaseHTTPRequestHandler):
         view = _State(base_url or state.url, state.headers, state.timeout, key=state.key)
         view.segments = state.segments
         view.lock = state.lock
-        text = _filter_served(text, state.key, base_url or state.url)
+        if state.trim_pending:
+            # 新连接：把「已经下载过的分片」从列表头上摘掉，起播点就落在
+            # 第一个还没下载的分片上 —— 重连期间漏掉的那几片会被补回来。
+            text = _filter_served(text, state.key, base_url or state.url)
+            state.trim_pending = False
+            view.trim_pending = False
         body = _rewrite(view, text).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/vnd.apple.mpegurl")
