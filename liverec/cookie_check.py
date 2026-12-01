@@ -37,7 +37,7 @@ import httpx
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
-LABELS = {"douyin": "抖音", "bilibili": "B站", "huya": "虎牙", "douyu": "斗鱼"}
+LABELS = {"douyin": "抖音", "bilibili": "B站", "douyu": "斗鱼"}
 
 # 进程内缓存「已确认登录」的结果：抖音会轮换 sessionid，同一份 Cookie 连点几次检测会被判未登录，
 # 缓存下来避免绿→蓝来回跳。
@@ -54,8 +54,6 @@ REQUIRED: dict[str, list[list[str]]] = {
     "bilibili": [["SESSDATA"]],
     # 斗鱼登录后是 acf_jwt_token（JWT，能解出 uid/exp）+ dy_auth/dy_did 这一套
     "douyu": [["acf_jwt_token", "acf_dmjwt_token", "acf_auth", "dy_auth"]],
-    # 虎牙登录后的 cookie 是 udb_* 那一套：udb_uid + (udb_biztoken 或 udb_cred)
-    "huya": [["udb_uid", "yyuid"], ["udb_biztoken", "udb_cred", "udb_auth", "yy_auth"]],
 }
 
 
@@ -250,47 +248,14 @@ async def _check_douyin(cli: httpx.AsyncClient, parsed: dict[str, str]) -> dict[
 
 async def _check_reach(cli: httpx.AsyncClient, platform: str, parsed: dict[str, str],
                       proxy: str = "") -> dict[str, Any]:
-    """斗鱼/虎牙没有公开的登录态接口：做必备字段 + 站点连通性校验。"""
-    home = {"douyu": "https://www.douyu.com/", "huya": "https://www.huya.com/"}[platform]
+    """斗鱼没有公开的登录态接口：做必备字段 + 站点连通性校验。"""
+    home = "https://www.douyu.com/"
     label = LABELS[platform]
     gaps = missing_fields(platform, parsed)
     if gaps:
         return _result(platform, "format", False,
                        f"缺少必要字段：{'、'.join(gaps)}",
                        f"在浏览器登录 {home} 后，把 Cookie 整段复制过来。")
-
-    # 虎牙登录后带的是 udb_* 那一套：udb_uid + udb_biztoken + udb_cred，udb_status=10 表示已登录
-    uid = (parsed.get("udb_uid") or parsed.get("yyuid") or "").strip()
-    token = (parsed.get("udb_biztoken") or parsed.get("udb_cred") or "").strip()
-    logged_shape = bool(uid.isdigit() and len(token) >= 20)
-
-    try:
-        r = await cli.get(home, headers={"Referer": home})
-    except Exception as exc:  # noqa: BLE001 - 网络错误直接回给用户
-        return _result(platform, "network", None, f"连不上{label}：{type(exc).__name__}",
-                       "检查网络或代理设置后再试。")
-    if r.status_code >= 400:
-        return _result(platform, "network", None, f"{label}首页返回 HTTP {r.status_code}",
-                       "可能是网络或风控拦截，稍后再试。")
-
-    if platform == "huya":
-        # 虎牙有真正的登录态接口：udblgn 的 cookie/verify（appId=5002）
-        from liverec import huya as _huya  # noqa: PLC0415
-
-        raw_cookie = "; ".join(f"{k}={v}" for k, v in parsed.items())
-        ok, message = await asyncio.to_thread(_huya.cookie_state, raw_cookie, proxy)
-        if ok is True:
-            return _result(platform, "login", True, f"登录有效：{message}",
-                           "登录态 Cookie 能让虎牙取流更稳（匿名时常被 CDN 限流）。")
-        if ok is False:
-            return _result(platform, "expired", False, f"Cookie 已失效：{message}",
-                           "在浏览器重新登录 huya.com，再把 Cookie 整段复制过来。")
-        status = (parsed.get("udb_status") or "").strip()
-        hint = "（udb_status=10，登录态标记）" if status == "10" else ""
-        return _result(platform, "likely", None,
-                       f"检测到登录态字段：uid {uid}{hint}",
-                       f"udblgn 没给出明确结论（{message or '无返回码'}）；"
-                       "结构上像是已登录，但如果录制日志出现 403/鉴权失败，重新登录一次再复制 Cookie 即可。")
 
     looks_logged = bool(re.search(r"(用户中心|退出登录|个人中心)", r.text or ""))
     return _result(platform, "format", None,

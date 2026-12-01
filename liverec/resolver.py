@@ -24,7 +24,6 @@ class ResolveError(RuntimeError):
 PLATFORMS = {
     "douyin": {"label": "抖音", "color": "#ff4d6a"},
     "bilibili": {"label": "B站", "color": "#38bdf8"},
-    "huya": {"label": "虎牙", "color": "#f5a524"},
     "douyu": {"label": "斗鱼", "color": "#ff7a45"},
     "custom": {"label": "自定义", "color": "#94a3b8"},
 }
@@ -36,8 +35,6 @@ def detect_platform(url: str) -> str:
         return "douyin"
     if "live.bilibili.com" in u or "b23.tv" in u:
         return "bilibili"
-    if "huya.com" in u:
-        return "huya"
     if "douyu.com" in u:
         return "douyu"
     if u.endswith(".m3u8") or u.endswith(".flv"):
@@ -135,7 +132,7 @@ def _douyu_info(url: str, cookie: str, proxy: str) -> dict[str, Any]:
 
 _MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
               "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
-# 斗鱼/虎牙的移动页只在「老安卓 UA」下才返回含签名与流地址的 JSON，iPhone UA 会拿到精简页。
+# 斗鱼的移动页只在「老安卓 UA」下才返回含签名与流地址的 JSON，iPhone UA 会拿到精简页。
 _ANDROID_UA = ("Mozilla/5.0 (Linux; Android 5.0; SM-G900P Build/LRX21T) AppleWebKit/537.36 "
                "(KHTML, like Gecko) Chrome/75.0.3770.100 Mobile Safari/537.36 ")
 _DOUYU_DID = "10000000000000000000000000001501"
@@ -621,39 +618,6 @@ def _resolve_douyin(url: str, quality_code: str, cookie: str, proxy: str) -> dic
 
 
 
-# ---------------- 虎牙：实现已独立到 liverec/huya.py ----------------
-# 虎牙的地址一次性签名、多 CDN 线路、静态 HLS 分片，与其它三个平台差别太大，
-# 所以解析与录制策略都放在独立模块里，这里只留兼容用的转发函数。
-
-
-def _huya_module():
-    from . import huya  # noqa: PLC0415 - 延迟导入，避免循环依赖
-
-    return huya
-
-
-def refresh_route(url: str) -> None:
-    """只丢房间信息缓存、保留线路游标（虎牙换线时用）。"""
-    try:
-        _huya_module().refresh(url)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def rotate_route(url: str) -> None:
-    """把线路游标推进一格：下一次解析换下一条候选（真正换线）。"""
-    try:
-        _huya_module().rotate(url)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _resolve_huya(url: str, quality_code: str, cookie: str, proxy: str) -> dict[str, Any]:
-    return _huya_module().resolve(url, quality_code, cookie, proxy)
-
-
-def drop_cache(url: str) -> None:
-    _huya_module().drop_cache(url)
 
 
 
@@ -875,16 +839,6 @@ def _blocking_qualities(url: str, platform: str, cookie: str, proxy: str) -> dic
             pass
         info["note"] = ("斗鱼按所选档位真正切换码率（原画 / 蓝光 / 超清 / 高清 / 流畅），"
                         "档位来自房间的 multirates；平台没给的档位不会出现在列表里")
-    elif platform == "huya":
-        from . import huya  # noqa: PLC0415 - 虎牙实现在独立模块里
-
-        got = huya.qualities(url, cookie, proxy)
-        info["qualities"] = got.get("qualities") or []
-        info["anchor"] = str(got.get("anchor") or "")
-        info["title"] = str(got.get("title") or "")
-        info["isLive"] = bool(got.get("isLive"))
-        info["note"] = ("虎牙按码率就近选线路，档位以房间实际提供的为准；"
-                        "「蓝光20M / 2K HDR」这类高档位只有主播推了对应码率才会出现")
     elif platform == "douyin":
         web_rid = _douyin_web_rid(url, proxy)
         room, user = _douyin_enter(web_rid, cookie, proxy)
@@ -987,12 +941,11 @@ def _blocking_resolve(
     proxy: str,
     semaphore: threading.Semaphore | None = None,
     quality_raw: str = "",
-    probe: bool = True,
 ) -> dict[str, Any]:
     """在线程中执行；解析全部走内置实现，不再依赖上游 core.src。
 
-    quality_raw 是用户在界面上选的那一档的原文（虎牙会是「蓝光20M」这种带码率的名字），
-    不能归一成六档码，否则虎牙多档位会被合并。
+    quality_raw 是用户在界面上选的那一档的原文（带码率的名字，如「原画（蓝光10M）」），
+    不能归一成六档码，否则同档多码率会被合并。
     """
     own = semaphore or _GLOBAL_SEM
     own.acquire()
@@ -1002,9 +955,6 @@ def _blocking_resolve(
             raise ResolveError(disabled)
         if platform == "douyin":
             info = _resolve_douyin(url, quality_code, cookie, proxy)
-        elif platform == "huya":
-            info = _huya_module().resolve(url, quality_raw or quality_code, cookie, proxy,
-                                          probe=probe)
         elif platform == "douyu":
             info = _resolve_douyu(url, _name_to_quality(quality_raw) or quality_code, cookie, proxy)
         elif platform == "bilibili":
@@ -1035,14 +985,6 @@ def _blocking_resolve(
         "lines": info.get("lines") or [],
         "quality_note": info.get("quality_note") or "",
         "quality_actual": info.get("quality_actual") or "",
-        # 虎牙：这条地址的签名租约（录制端据此提前换签，不用等 CDN 掐断）
-        "issued_at": info.get("issued_at"),
-        "refresh_at": info.get("refresh_at"),
-        "expire_at": info.get("expire_at"),
-        "format": info.get("format") or "",
-        "cdn": info.get("cdn") or "",
-        # 虎牙：这条线路的身份，录制端失败时用它把线拉黑
-        "line_key": info.get("line_key") or "",
     }
 
 
@@ -1060,7 +1002,6 @@ async def resolve(
     cookie: str = "",
     proxy: str = "",
     semaphore: threading.Semaphore | None = None,
-    probe: bool = True,
 ) -> dict[str, Any]:
     """异步门面：返回 {is_live, anchor_name, title, record_url, platform, error}。"""
     from .config import QUALITY_CODES
@@ -1079,7 +1020,7 @@ async def resolve(
     code = QUALITY_CODES.get(canonical, "OD")
     try:
         info = await asyncio.to_thread(_blocking_resolve, url, platform, code, cookie, proxy,
-                                       semaphore, quality_zh, probe)
+                                       semaphore, quality_zh)
     except Exception as exc:  # 解析失败只影响该房间
         msg = str(exc) if getattr(exc, "user_facing", False) else f"{type(exc).__name__}: {exc}"
         return {"is_live": False, "platform": platform, "anchor_name": "", "title": "",

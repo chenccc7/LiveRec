@@ -58,7 +58,6 @@ FORMATS = ["ts", "mkv", "flv", "mp4", "mp3", "m4a"]
 COOKIE_KEYS = {
     "douyin": "抖音cookie",
     "bilibili": "b站cookie",
-    "huya": "虎牙cookie",
     "douyu": "斗鱼cookie",
 }
 
@@ -373,7 +372,7 @@ def _quality_class(name: str) -> str:
 def effective_quality(room: dict[str, Any]) -> str:
     """URL_config.ini 里那一列写什么。
 
-    - 用户选的是**平台自己的档位名**（虎牙「原画（蓝光30M）」、斗鱼「原画（蓝光10M）」）就原样写，
+    - 用户选的是**平台自己的档位名**（斗鱼「原画（蓝光10M）」）就原样写，
       不能用归一后的「蓝光」把它盖掉；文件名里带码率，换平台后也知道当初要的是哪一档。
     - 选的是归一档（原画/超清…）而平台实际只给了另一档（真降级），才写实际档位。
     """

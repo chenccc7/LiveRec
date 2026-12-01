@@ -294,13 +294,11 @@ def create_client(platform: str, url: str, cookie: str = ""):
     from .bilibili import BilibiliDanmaku
     from .douyu import DouyuDanmaku
     from .douyin import DouyinDanmaku
-    from .huya import HuyaDanmaku
 
     makers = {
         "bilibili": BilibiliDanmaku,
         "douyu": DouyuDanmaku,
         "douyin": DouyinDanmaku,
-        "huya": HuyaDanmaku,
     }
     maker = makers.get(platform)
     if maker is None:

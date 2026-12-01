@@ -19,7 +19,7 @@
 
 - Web 服务：[fastapi](https://github.com/fastapi/fastapi)（MIT）、[uvicorn](https://github.com/encode/uvicorn)（BSD-3）、starlette（BSD-3）、pydantic（MIT）、python-multipart（Apache-2.0）
 - 网络：[requests](https://github.com/psf/requests)（Apache-2.0）、[httpx](https://github.com/encode/httpx)（BSD-3）、[websockets](https://github.com/python-websockets/websockets)（BSD-3）、brotli（MIT）、protobuf（BSD-3）
-- 解析：[yt-dlp](https://github.com/yt-dlp/yt-dlp)（Unlicense，仅虎牙兜底解析用）
+- 解析：[yt-dlp](https://github.com/yt-dlp/yt-dlp)（Unlicense，本版本已不再使用）
 - 日志：[loguru](https://github.com/Delgan/loguru)（MIT）
 
 ## 三、仓库内嵌的第三方脚本
@@ -31,9 +31,8 @@
 ## 四、参考过的实现（未直接引用代码）
 
 - [ihmily/DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder)（MIT）：项目早期的平台解析思路参考。**当前版本已移除对其 `core/` 的依赖**，仓库与分发包中均不含它的代码。
-- [stream-rec/stream-rec](https://github.com/stream-rec/stream-rec)：虎牙取流（FLV/HLS 线路矩阵 + antiCode 签名的算法顺序）与弹幕 TARS 协议的思路参考。
 - [xfgryujk/blivedm](https://github.com/xfgryujk/blivedm)（MIT）：B 站弹幕协议（buvid3 + wbi 签名）参考。
-- [wbt5/real-url](https://github.com/wbt5/real-url)（MIT）：虎牙/斗鱼取流思路参考。
+- [wbt5/real-url](https://github.com/wbt5/real-url)（MIT）：斗鱼取流思路参考。
 
 ## 五、仅开发期使用（不随分发包）
 

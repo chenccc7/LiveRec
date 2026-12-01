@@ -18,7 +18,7 @@ from .config import Config
 from .logbook import LOG, FileSink, log
 from .manager import Manager, sleep_forever
 
-APP_VERSION = "0.3.9"
+APP_VERSION = "0.4.0"
 FILE_SINK = FileSink()
 LOG.subscribe(FILE_SINK.write)
 
@@ -116,7 +116,7 @@ RECENT: dict[str, deque] = {}
 
 def _cookies_masked() -> dict[str, Any]:
     out = {}
-    for key, value in {p: cfg.cookie(p) for p in ("douyin", "bilibili", "huya", "douyu")}.items():
+    for key, value in {p: cfg.cookie(p) for p in ("douyin", "bilibili", "douyu")}.items():
         masked = ""
         if value:
             masked = f"{'*' * 8}{value[-4:]}" if len(value) > 8 else "*" * len(value)
@@ -127,7 +127,7 @@ def _cookies_masked() -> dict[str, Any]:
 async def _cookie_audit() -> None:
     """启动时把四份 Cookie 全查一遍，结果写进运行日志（各平台只记一条）。"""
     await asyncio.sleep(1.2)
-    labels = {"douyin": "抖音", "bilibili": "B站", "huya": "虎牙", "douyu": "斗鱼"}
+    labels = {"douyin": "抖音", "bilibili": "B站", "douyu": "斗鱼"}
     for platform, label in labels.items():
         raw = cfg.cookie(platform)
         if not raw:
@@ -139,7 +139,7 @@ async def _cookie_audit() -> None:
             log("WARN", f"Cookie 启动校验 · {label}：检测失败 {type(exc).__name__}: {exc}")
             continue
         message = res.get("message") or ""
-        if res.get("state") == "login" or (res.get("state") == "likely" and platform in ("huya", "douyu")):
+        if res.get("state") == "login" or (res.get("state") == "likely" and platform == "douyu"):
             log("SUCCESS", f"Cookie 启动校验 · {label}：{message}")
         elif res.get("ok") is False:
             log("WARN", f"Cookie 启动校验 · {label}：{message}")
@@ -510,7 +510,7 @@ async def api_cookie_check(body: CookieCheckBody):
         raw = cfg.cookie(platform)
     result = await cookie_check.check_cookie(platform, raw, "")
     label = result.get("label") or platform
-    if result.get("state") == "login" or (result.get("state") == "likely" and platform in ("huya", "douyu")):
+    if result.get("state") == "login" or (result.get("state") == "likely" and platform == "douyu"):
         log("SUCCESS", f"{label} Cookie 检测：{result.get('message')}")
     elif result.get("ok") is False:
         log("WARN", f"{label} Cookie 检测：{result.get('message')}")

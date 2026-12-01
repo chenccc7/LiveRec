@@ -20,7 +20,7 @@ from typing import Callable, Dict
 import requests
 import urllib3
 
-# 直播 CDN 的证书链经常不完整（虎牙的 tx.hls 就是这样），本机中转统一不校验，
+# 直播 CDN 的证书链经常不完整，本机中转统一不校验，
 # 否则 requests 会抛 SSLError。这个中转只连「直播流地址」，不承载其它请求。
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -38,162 +38,18 @@ _DEFAULT_UA = (
 #   * 一个分片完整转发给 ffmpeg 之后，记下它的规范化地址（去掉签名 query）；
 #   * 之后拼播放列表时，把已经转发过的分片整条（含 #EXTINF）跳过。
 # 这样新一轮的列表从「第一个还没转发过的分片」开始：既不重复，也不丢内容。
-_SERVED: dict[str, dict[str, float]] = {}
-_SERVED_LOCK = threading.Lock()
-_SERVED_TTL = 900.0     # 15 分钟后忘掉，足够覆盖一场直播的换段间隔
-_SERVED_MAX = 2000      # 每个房间最多记 2000 个分片地址
-
-
-def _canon(uri: str) -> str:
-    """去掉签名 query，只留 scheme://host/path，作为分片的身份。"""
-    try:
-        parts = urllib.parse.urlsplit(uri)
-    except ValueError:
-        return uri
-    return f"{parts.scheme}://{parts.netloc}{parts.path}"
-
-
-def _served_bucket(key: str) -> dict[str, float]:
-    with _SERVED_LOCK:
-        bucket = _SERVED.setdefault(key, {})
-        cutoff = time.time() - _SERVED_TTL
-        for uri, ts in list(bucket.items()):
-            if ts < cutoff:
-                bucket.pop(uri, None)
-        return bucket
-
-
-def mark_served(key: str, uri: str) -> None:
-    """一个分片完整转发之后调用，记下来别再发给 ffmpeg。"""
-    if not key or not uri:
-        return
-    with _SERVED_LOCK:
-        bucket = _SERVED.setdefault(key, {})
-        bucket[_canon(uri)] = time.time()
-        while len(bucket) > _SERVED_MAX:
-            bucket.pop(next(iter(bucket)), None)
-
-
-_INTERRUPTED: dict[str, float] = {}
-_INTERRUPTED_LOCK = threading.Lock()
-_INTERRUPTED_TTL = 600.0
-
-
-def mark_interrupted(key: str) -> None:
-    """记下「这个房间刚刚有一片没下完整」，重连后要把它补回来。"""
-    if not key:
-        return
-    now = time.time()
-    with _INTERRUPTED_LOCK:
-        _INTERRUPTED[key] = now
-        for name, ts in list(_INTERRUPTED.items()):
-            if now - ts > _INTERRUPTED_TTL:
-                _INTERRUPTED.pop(name, None)
-
-
-def last_interrupt_at(key: str) -> float:
-    """这个房间最近一次「分片没下完整」的时刻（墙钟），没有则 0。"""
-    if not key:
-        return 0.0
-    with _INTERRUPTED_LOCK:
-        return float(_INTERRUPTED.get(key) or 0.0)
-
-
-def interrupted_recent(key: str, within: float = 60.0) -> bool:
-    if not key:
-        return False
-    with _INTERRUPTED_LOCK:
-        ts = _INTERRUPTED.get(key) or 0.0
-    return bool(ts) and (time.time() - ts) <= within
-
-
-def served_count(key: str) -> int:
-    """已经转发出去多少个分片（调试/自检用）。"""
-    return len(_SERVED.get(key, {}) or {})
-
-
-def _absolutize(base_url: str, uri: str) -> str:
-    base = base_url.split("?")[0]
-    query = "?" + base_url.split("?", 1)[1] if "?" in base_url else ""
-    folder = base.rsplit("/", 1)[0]
-    if uri.startswith("http://") or uri.startswith("https://"):
-        return uri
-    if uri.startswith("//"):
-        return "https:" + uri
-    tail = "" if "?" in uri else query
-    if uri.startswith("/"):
-        root = urllib.parse.urlsplit(base)
-        return f"{root.scheme}://{root.netloc}{uri}" + tail
-    return f"{folder}/{uri}" + tail
-
-
-def _filter_served(text: str, key: str, base_url: str = "") -> str:
-    """把已经转发过的分片从播放列表里摘掉（只有 media 列表才处理）。"""
-    if not key or "#EXTINF" not in text:
-        return text
-    served = _served_bucket(key)
-    if not served:
-        return text
-
-    head: list[str] = []
-    entries: list[tuple[list[str], str]] = []
-    pending: list[str] = []
-    seen_seg = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("#"):
-            pending.append(line)
-            continue
-        if not seen_seg:
-            # 第一个分片之前混着「全局标签」和它自己的 #EXTINF，要分开：
-            # 全局标签进 head，EXTINF 跟着这一条分片走。
-            head = [h for h in pending if not h.strip().startswith("#EXTINF")]
-            labels = [h for h in pending if h.strip().startswith("#EXTINF")]
-            pending = []
-            seen_seg = True
-        else:
-            labels, pending = pending, []
-        entries.append((labels, stripped))
-    if not entries:
-        return text
-
-    def is_served(uri: str) -> bool:
-        return _canon(_absolutize(base_url, uri)) in served
-
-    keep = [i for i, (_labels, uri) in enumerate(entries) if not is_served(uri)]
-    if not keep:
-        keep = [len(entries) - 1]      # 全都被转发过：留最后一个，别让 ffmpeg 拿到空列表
-    dropped = keep[0]
-    if dropped:
-        # 前面跳过了 N 个分片，MEDIA-SEQUENCE 要跟着加，否则序号会倒退
-        head = [re.sub(r"^(#EXT-X-MEDIA-SEQUENCE:)(\d+)$",
-                       lambda m: f"{m.group(1)}{int(m.group(2)) + dropped}", h)
-                for h in head]
-
-    out: list[str] = list(head)
-    for idx in keep:
-        labels, uri = entries[idx]
-        out.extend(labels)
-        out.append(uri)
-    return "\n".join(out) + "\n"
-
-
 class _State:
     """播放列表与分片的共享状态（一个代理实例一份）。"""
 
     def __init__(self, url: str, headers: dict[str, str], timeout: float = 15.0,
-                 signer: Callable[[str], str] | None = None, key: str = "") -> None:
+                 signer: Callable[[str], str] | None = None) -> None:
         self.url = url
         # 同一个房间跨多轮代理共享的「已转发分片」表的键（一般用房间 URL）
-        self.key = key
         # 只有「新连接的第一份播放列表」需要跳过已下载的分片（从第一片未下载的起播）。
         # 之后的列表必须给完整窗口，否则只剩一两片，ffmpeg 会饿死并整体滞后。
-        self.trim_pending = True
         self.headers = headers
         self.timeout = timeout
-        # 有些平台（虎牙）每次请求都要现算签名，播放列表每刷新一次就得重签一次
+        # 有些平台的播放地址带一次性签名，播放列表每刷新一次就得重签一次
         self.signer = signer
         self.segments: Dict[str, str] = {}
         self.last_text = ""
@@ -228,7 +84,7 @@ def _rewrite(state: _State, text: str) -> str:
             return uri
         if uri.startswith("//"):
             return "https:" + uri
-        # 分片自己带查询串（虎牙每个分片都有自己的 wsSecret）时不能再拼播放列表的签名，
+        # 分片自己带查询串（每个分片都有自己的签名）时不能再拼播放列表的签名，
         # 否则会变成 `?wsSecret=A&...?wsSecret=B&...`，CDN 直接 403。
         tail = "" if "?" in uri else query
         if uri.startswith("/"):
@@ -239,7 +95,7 @@ def _rewrite(state: _State, text: str) -> str:
     out: list[str] = []
 
     def safe_register(uri: str) -> str:
-        """注册分片；解析不了的行原样保留（虎牙偶尔会给出带方括号的坏 URI）。"""
+        """注册分片；解析不了的行原样保留（偶尔会出现带方括号的坏 URI）。"""
         try:
             return state.register(uri)
         except Exception:  # noqa: BLE001 - 保住整篇播放列表比纠一条坏行重要
@@ -294,7 +150,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._fail(404, b"not found")
 
     def _playlist(self, state: _State) -> None:
-        # 虎牙这类 CDN 的签名基本是「一次一签」，同一地址重放就会 403，
+        # 这类 CDN 的签名基本是「一次一签」，同一地址重放就会 403，
         # 所以每次刷新都重新签名，并且失败时再试两次（每次都是新的签名）。
         resp = None
         target = state.url
@@ -357,22 +213,16 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             target, text = child, (sub.text or "")
         # 用当次真正请求的地址来拼绝对地址（签名参数跟着变）
-        view = _State(target, state.headers, state.timeout, key=state.key)
+        view = _State(target, state.headers, state.timeout)
         view.segments = state.segments
         view.lock = state.lock
         state.last_text = text
         self._send_playlist(state, text, target)
 
     def _send_playlist(self, state: _State, text: str, base_url: str = "") -> None:
-        view = _State(base_url or state.url, state.headers, state.timeout, key=state.key)
+        view = _State(base_url or state.url, state.headers, state.timeout)
         view.segments = state.segments
         view.lock = state.lock
-        if state.trim_pending:
-            # 新连接：把「已经下载过的分片」从列表头上摘掉，起播点就落在
-            # 第一个还没下载的分片上 —— 重连期间漏掉的那几片会被补回来。
-            text = _filter_served(text, state.key, base_url or state.url)
-            state.trim_pending = False
-            view.trim_pending = False
         body = _rewrite(view, text).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/vnd.apple.mpegurl")
@@ -385,8 +235,7 @@ class _Handler(BaseHTTPRequestHandler):
         # 分片地址里又出现 m3u8（主播放列表 → 子列表）时，仍然走「重新取 + 改写」，
         # 不然子列表会带着上一跳的签名去请求，几秒后必 403。
         if urllib.parse.urlsplit(target).path.lower().endswith(".m3u8"):
-            view = _State(target, state.headers, state.timeout, signer=state.signer,
-                          key=state.key)
+            view = _State(target, state.headers, state.timeout, signer=state.signer)
             view.segments = state.segments
             view.lock = state.lock
             self._playlist(view)
@@ -405,27 +254,14 @@ class _Handler(BaseHTTPRequestHandler):
         if length:
             self.send_header("Content-Length", length)
         self.end_headers()
-        sent = 0
-        broken = False
         try:
             for chunk in resp.iter_content(65536):
                 if chunk:
                     self.wfile.write(chunk)
-                    sent += len(chunk)
         except Exception:  # noqa: BLE001 客户端断开（ffmpeg 被杀）时静默
-            broken = True
+            pass
         finally:
             resp.close()
-        expect = int(length or 0)
-        # 客户端中途断开 = 这一片没真正落进 ffmpeg（虎牙分片多为 chunked，没有
-        # Content-Length 可对账，所以「写盘报错」才是可靠信号）。
-        if broken or (expect and sent < expect * 0.98):
-            # 没转发完（ffmpeg 被杀 / 连接断了）：这一片不能算「已下载」，
-            # 否则重连时会被跳过、尾巴永远补不回来。
-            mark_interrupted(getattr(state, "key", ""))
-            return
-        # 分片完整转发给 ffmpeg 了：记下来，下一轮播放列表不要再给它
-        mark_served(getattr(state, "key", ""), target)
 
     def _fail(self, code: int, body: bytes) -> None:
         self.send_response(code)
@@ -439,8 +275,8 @@ class HlsProxy:
     """把一个 m3u8 地址包装成本地可直连的地址。"""
 
     def __init__(self, url: str, headers: dict[str, str] | None = None,
-                 signer: Callable[[str], str] | None = None, key: str = "") -> None:
-        self.state = _State(url, dict(headers or {}), signer=signer, key=key)
+                 signer: Callable[[str], str] | None = None) -> None:
+        self.state = _State(url, dict(headers or {}), signer=signer)
         self.state.headers.setdefault("User-Agent", _DEFAULT_UA)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None

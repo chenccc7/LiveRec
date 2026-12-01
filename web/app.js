@@ -8,7 +8,6 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const PLAT = {
   douyin:   { name: '抖音', cls: 'douyin',   color: '#fe2c55' },
   bilibili: { name: 'B站',  cls: 'bilibili', color: '#00a1d6' },
-  huya:     { name: '虎牙', cls: 'huya',     color: '#ff9600' },
   douyu:    { name: '斗鱼', cls: 'douyu',    color: '#ff6d00' },
   custom:   { name: '自定义', cls: 'douyu',  color: '#6b7280' },
   unknown:  { name: '未知', cls: 'douyu',    color: '#6b7280' }
@@ -638,7 +637,7 @@ function renderAll() {
   if (!S.rooms.length) {
     grid.innerHTML = `<div class="empty" style="grid-column:1/-1;text-align:center;padding:64px 0;color:#5b6579;line-height:2">
       <div style="font-size:15px;color:#8b95a8">还没有添加直播间</div>
-      <div>点右上角「添加直播间」粘贴地址即可，支持抖音 / B站 / 斗鱼 / 虎牙</div>
+      <div>点右上角「添加直播间」粘贴地址即可，支持抖音 / B站 / 斗鱼</div>
     </div>`;
     return;
   }
@@ -1240,7 +1239,7 @@ if (saveBtn) {
 }
 
 /* ── Cookie 有效性检测 ─────────────────────────────── */
-const CK_LABEL = { douyin: '抖音', bilibili: 'B站', huya: '虎牙', douyu: '斗鱼' };
+const CK_LABEL = { douyin: '抖音', bilibili: 'B站', douyu: '斗鱼' };
 
 function paintCookieChip(platform, result) {
   const chip = document.querySelector(`[data-ckout="${platform}"]`);
@@ -1290,7 +1289,7 @@ function openSettings() {
   const st = S.settings;
   const cookieKeys = [
     ['douyin', '抖音 cookie'], ['bilibili', 'B站 cookie'],
-    ['huya', '虎牙 cookie'], ['douyu', '斗鱼 cookie']
+    ['douyu', '斗鱼 cookie']
   ];
   const cookieFields = cookieKeys.map(([k, label]) => {
     const c = S.cookies[k] || {};
@@ -1341,7 +1340,7 @@ function openSettings() {
 
         ${cookieFields}
       </div>
-      <div class="hint-line">四个平台的取流与弹幕都已内置（虎牙录制在本版重新实现：多 CDN × 双格式取线路 + WUP 兜底 token + 本地 HLS 中转续签）。「检测」只做验证、不会保存，保存请点右下角。</div>
+      <div class="hint-line">三个平台的取流与弹幕都已内置（抖音 / B站 / 斗鱼）。「检测」只做验证、不会保存，保存请点右下角。</div>
     </div>
     <div class="mfoot">
       <span style="color:#5b6579;font-size:12px">保存后立即生效，正在录制的房间不受影响</span>

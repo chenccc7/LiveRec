@@ -67,13 +67,23 @@ class Manager:
                 })
             if rooms:
                 log("INFO", f"已从 URL_config.ini 导入 {len(rooms)} 个直播间")
+        kept = []
+        for room in rooms:
+            # 虎牙在这一版整体移除：老房间留着只会每次启动都报「无法识别的平台」，
+            # 这里直接丢掉并记一条日志，让用户知道为什么卡片不见了。
+            if "huya.com" in str(room.get("url") or "").lower():
+                log("INFO", f"{room.get('anchor') or room.get('url')} 是虎牙直播间，"
+                            f"本版本已不再支持虎牙，已从列表移除")
+                continue
+            kept.append(room)
+        rooms = kept
         for room in rooms:
             rid = str(room.get("id") or uuid.uuid4().hex[:10])
             room["id"] = rid
             room.setdefault("quality", self.cfg.quality())
             room.setdefault("danmaku", True)
             room.setdefault("enabled", True)
-            # 平台整体下线（比如虎牙）时，老房间留着卡片但不再自动拉起，避免每分钟报错刷日志
+            # 平台整体下线时，老房间留着卡片但不再自动拉起，避免每分钟报错刷日志
             if resolver.platform_disabled_reason(resolver.detect_platform(room.get("url", ""))):
                 room["enabled"] = False
                 room["unattended"] = False
@@ -152,7 +162,7 @@ class Manager:
             if room.get("url") == url:
                 raise ValueError("该直播间已存在")
         rid = uuid.uuid4().hex[:10]
-        # 画质不再白名单校验：虎牙等平台用「蓝光20M」这种房间自带的档位名，
+        # 画质不再白名单校验：平台会用「蓝光20M」这种房间自带的档位名，
         # 归一成六档会把不同码率的档位合并掉。非空即保留，空才回落到默认。
         quality = (quality or "").strip() or self.cfg.quality()
         room = {
@@ -455,7 +465,7 @@ class Manager:
                     "url": room.get("url"),
                     "platform": resolver.detect_platform(room.get("url", "")),
                     "platformLabel": {"douyin": "抖音", "bilibili": "B站",
-                                      "huya": "虎牙", "douyu": "斗鱼"}.get(
+                                      "douyu": "斗鱼"}.get(
                         resolver.detect_platform(room.get("url", "")), "其它"),
                     "quality": room.get("quality"),
                     "anchor": room.get("anchor") or "",
