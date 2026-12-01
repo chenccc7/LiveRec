@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS danmaku (
     content      TEXT,
     gift_name    TEXT,
     gift_count   INTEGER,
-    repeat       INTEGER
+    repeat       INTEGER,
+    color        INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_danmaku_session ON danmaku(session_id);
 CREATE INDEX IF NOT EXISTS idx_danmaku_offset ON danmaku(session_id, offset_ms);
@@ -54,6 +55,10 @@ class DanmakuStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.executescript(_SCHEMA)
+        # 老的 danmaku.db 没有 color 列：就地补上，避免升级后写入报错
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(danmaku)")}
+        if "color" not in cols:
+            self._conn.execute("ALTER TABLE danmaku ADD COLUMN color INTEGER DEFAULT 0")
         self._conn.commit()
 
     def start_session(self, session_id: str, platform: str, room_key: str,
@@ -79,13 +84,14 @@ class DanmakuStore:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO danmaku(session_id, platform, room_key, ts_ms, offset_ms, type,"
-                " user_id, nickname, content, gift_name, gift_count, repeat)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " user_id, nickname, content, gift_name, gift_count, repeat, color)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     session_id, platform, room_key, row.get("ts_ms", 0), row.get("offset_ms", 0),
                     row.get("type", "chat"), row.get("user_id", ""), row.get("nickname", ""),
                     row.get("content", ""), row.get("gift_name", ""),
                     int(row.get("gift_count") or 0), int(row.get("repeat") or 0),
+                    int(row.get("color") or 0),
                 ),
             )
 
@@ -255,6 +261,8 @@ class DanmakuSession:
             "gift_name": evt.get("gift_name") or "",
             "gift_count": int(evt.get("gift_count") or 0),
             "repeat": int(evt.get("repeat") or 0),
+            # 弹幕颜色 0xRRGGBB；0 = 平台默认色（白色），前端按默认渲染
+            "color": int(evt.get("color") or 0) & 0xFFFFFF,
         }
         # 到了下一段就换文件：offset_ms 是从这场开录算起的，除以分段时长就是段号
         if self.segment_seconds > 0 and not self.external_parts:

@@ -155,6 +155,8 @@ class DouyuDanmaku:
                 "user_id": f.get("uid", ""),
                 "nickname": f.get("nn", ""),
                 "content": f.get("txt", ""),
+                # col 是十进制 RGB；0/缺省表示平台默认色
+                "color": _to_int(f.get("col")) & 0xFFFFFF,
             })
         elif kind == "dgb":
             emit({

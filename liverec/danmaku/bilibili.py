@@ -245,11 +245,20 @@ class BilibiliDanmaku:
                 return
             content = str(info[1])
             user = info[2] or []
+            # 弹幕颜色在 info[0][3]（十进制 RGB），老版本里偶尔缺失
+            color = 0
+            meta = info[0] if isinstance(info[0], list) else []
+            if len(meta) > 3:
+                try:
+                    color = int(meta[3]) & 0xFFFFFF
+                except (TypeError, ValueError):
+                    color = 0
             emit({
                 "type": "chat",
                 "user_id": str(user[0]) if user else "",
                 "nickname": str(user[1]) if len(user) > 1 else "",
                 "content": content,
+                "color": color,
             })
         elif cmd == "SEND_GIFT":
             emit({

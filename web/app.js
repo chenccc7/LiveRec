@@ -275,7 +275,7 @@ async function loadAllDanmaku() {
       S.dm[rid] = items.slice(-200).map(it => ({
         type: it.type, nickname: it.nickname, content: it.content,
         giftName: it.gift_name || it.giftName, giftCount: it.gift_count || it.giftCount,
-        offsetMs: it.offset_ms || it.offsetMs
+        offsetMs: it.offset_ms || it.offsetMs, color: it.color
       }));
     } catch (err) {
       /* 单个房间拉历史失败不影响其它房间 */
@@ -626,8 +626,11 @@ function dmNode(d) {
   } else if (type === 'like') {
     text = d.content ? escapeHtml(d.content) : '点赞';
   }
+  // 平台给了自定义颜色就按原色渲染（0/空 = 默认色，交给 CSS）
+  const c = Number(d.color || 0);
+  const style = (c > 0 && type === 'chat') ? ` style="color:#${c.toString(16).padStart(6, '0')}"` : '';
   return `<div class="dmi ${type}"><span class="t">${fmtOffset(d.offsetMs)}</span>` +
-    `<span class="nick">${nick}</span><span class="txt">${text}</span></div>`;
+    `<span class="nick">${nick}</span><span class="txt"${style}>${text}</span></div>`;
 }
 
 function renderAll() {
@@ -705,7 +708,8 @@ function onDanmaku(evt) {
   if (!rid) return;
   (S.dm[rid] = S.dm[rid] || []).push({
     type: evt.type, nickname: evt.nickname, content: evt.content,
-    giftName: evt.gift_name, giftCount: evt.gift_count, offsetMs: evt.offset_ms
+    giftName: evt.gift_name, giftCount: evt.gift_count, offsetMs: evt.offset_ms,
+    color: evt.color
   });
   if (S.dm[rid].length > 200) S.dm[rid] = S.dm[rid].slice(-200);
 

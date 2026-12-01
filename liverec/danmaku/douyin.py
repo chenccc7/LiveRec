@@ -99,6 +99,17 @@ def _text(value: Any) -> str:
     return str(value)
 
 
+def _color_int(value: Any) -> int:
+    """抖音的 fullScreenTextColor 是 "#RRGGBB"，统一成 0xRRGGBB 整数。"""
+    text = _text(value).strip().lstrip("#")
+    if not text:
+        return 0
+    try:
+        return int(text, 16) & 0xFFFFFF
+    except ValueError:
+        return 0
+
+
 def _web_rid(url: str) -> str:
     """从各种抖音直播链接里取 web_rid（与 resolver 保持同一套规则）。"""
     m = re.search(r"live\.douyin\.com/(?:share/)?(\d+)", url or "")
@@ -183,7 +194,8 @@ class DouyinDanmaku:
             if not content:
                 return None
             return {"type": "chat", "user_id": _text(msg.user.id),
-                    "nickname": _text(msg.user.nickName), "content": content}
+                    "nickname": _text(msg.user.nickName), "content": content,
+                    "color": _color_int(msg.fullScreenTextColor)}
         if method == "WebcastEmojiChatMessage":
             msg = pb.EmojiChatMessage()
             msg.ParseFromString(payload)

@@ -25,6 +25,15 @@ _BAD_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 _RES_RE = re.compile(r"Stream #\d+:\d+.*?(\d{2,5})x(\d{2,5})")
 _PROGRESS_KEYS = ("out_time_us", "total_size", "bitrate", "speed", "progress")
 
+# H.264 的 VUI 里会声明「每秒多少个 tick」，规范算法是 time_scale / (2*num_units_in_tick)。
+# 大部分平台写 2000/1（=1000 fps），连正常 60 帧的流也这么标：ffmpeg 自己按时间戳
+# 显示 60 fps，但 MediaInfo / PotPlayer / Premiere 会照着 VUI 显示 1000 fps。
+# 一旦发现 VUI 明显离谱（>120），就把 SPS 里的值改写成真实帧率。
+_VUI_ALERT_FPS = 120.0
+# bsf 的 tick_rate 是直接写进 time_scale 的（num_units_in_tick 恒 1），
+# 所以想要 60fps 得传 120。实测：tick_rate=60 → 读回 30 fps，tick_rate=120 → 60 fps。
+_VUI_TICK_FALLBACK = 120
+
 # 录制过程中不会因为「多久没有新数据」而停止录制：
 # 只有 ffmpeg 自己退出时才会走到收尾。
 
@@ -52,6 +61,68 @@ def _discard_empty_files(out_dir: str, prefix: str) -> None:
                 os.remove(path)
     except OSError:
         pass
+
+async def _probe_stream_vui(target: str, platform: str, proxy: bool = False,
+                            timeout: float = 20.0) -> tuple[str, float, float]:
+    """读一个关键帧，返回 (codec, VUI 声明帧率, ffmpeg 推算帧率)。
+
+    VUI 帧率 = time_scale / (2 * num_units_in_tick)；SPS 里没写 timing_info 时返回 0。
+    整段只读「一个包」，代价很小；失败一律返回 ("", 0, 0)，不影响正常录制。
+    """
+    cmd = [paths.ffmpeg_exe(), "-hide_banner", "-nostdin", "-v", "trace",
+           "-protocol_whitelist", "rtmp,crypto,file,http,https,tcp,tls,udp,rtp,httpproxy"]
+    if target.lower().startswith(("http://", "https://")):
+        cmd += ["-user_agent", UA, "-rw_timeout", "10000000"]
+    if target.lower().startswith("https"):
+        cmd += ["-tls_verify", "0"]
+    if proxy:
+        cmd += ["-http_persistent", "0", "-live_start_index", "-1",
+                "-allowed_extensions", "ALL"]
+    if platform == "bilibili":
+        cmd += ["-headers",
+                "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n"]
+    elif platform == "douyin":
+        cmd += ["-headers", "Referer: https://live.douyin.com/\r\n"]
+    cmd += ["-i", target, "-map", "0:v:0", "-c", "copy",
+            "-bsf:v", "trace_headers", "-frames:v", "1", "-f", "null", "-"]
+    spawn_kwargs: dict[str, Any] = {}
+    if _NO_WINDOW_FLAGS:
+        spawn_kwargs["creationflags"] = _NO_WINDOW_FLAGS
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            **spawn_kwargs,
+        )
+    except Exception:  # noqa: BLE001 - 探针失败就当没有 VUI 信息
+        return "", 0.0, 0.0
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        return "", 0.0, 0.0
+    text = (err or b"").decode("utf-8", "ignore")
+    codec = ""
+    m = re.search(r"Video:\s*([A-Za-z0-9_]+)", text)
+    if m:
+        codec = m.group(1).lower()
+    real_fps = 0.0
+    m = re.search(r"Video:[^\n]*?,\s*([0-9.]+)\s*fps", text)
+    if m:
+        with contextlib.suppress(ValueError):
+            real_fps = float(m.group(1))
+    tick = scale = 0
+    m = re.search(r"num_units_in_tick\s+[01]+\s*=\s*(\d+)", text)
+    if m:
+        tick = int(m.group(1))
+    m = re.search(r"time_scale\s+[01]+\s*=\s*(\d+)", text)
+    if m:
+        scale = int(m.group(1))
+    vui_fps = scale / (2.0 * tick) if tick > 0 else 0.0
+    return codec, vui_fps, real_fps
+
 
 def _start_hls_proxy(url: str, platform: str, quiet: bool = False):
     """m3u8 走本地中转：把播放列表里带签名的相对 URI 改写掉，否则分片会 403。
@@ -506,8 +577,28 @@ class RecordTask:
         if proxy is not None:
             self._hls_logged = True
         target = proxy.local_url if proxy else stream_url
+        # 本场第一次拉流前探一次 VUI：平台有时把 60 帧的流标成 1000 帧，
+        # 这种元数据不改，PR/MediaInfo 会把时长算歪。每场只探一次，探不到就算了。
+        if not getattr(self, "_vui_checked", False):
+            self._vui_checked = True
+            self._vui_bsf = ""
+            codec, vui_fps, real_fps = await _probe_stream_vui(
+                target, self.platform, proxy=bool(proxy))
+            if codec == "h264" and vui_fps > _VUI_ALERT_FPS:
+                if 1.0 <= real_fps <= 130.0:
+                    tick = int(round(real_fps * 2))
+                else:
+                    tick = _VUI_TICK_FALLBACK
+                self._vui_bsf = f"h264_metadata=tick_rate={tick}"
+                log("INFO", f"{anchor} 流的帧率元数据有误（VUI 写的是 {vui_fps:.0f} fps，"
+                            f"实际约 {real_fps:.0f} fps），已按 {tick / 2:.0f} fps 改写")
+            elif codec == "h264":
+                log("INFO", f"{anchor} 帧率检查：VUI {vui_fps:.0f} fps / 实际 {real_fps:.0f} fps，无需修正")
+            elif codec:
+                log("INFO", f"{anchor} 视频编码 {codec}，跳过帧率元数据修正")
         cmd = self._build_cmd(target, out_pattern, fmt, split, split_time,
-                              allow_any_ext=bool(proxy))
+                              allow_any_ext=bool(proxy),
+                              bsf=getattr(self, "_vui_bsf", ""))
         try:
             spawn_kwargs: dict[str, Any] = {}
             if _NO_WINDOW_FLAGS:
@@ -625,7 +716,8 @@ class RecordTask:
             log("INFO", f"{anchor} 本次录制结束（{_fmt_size(self.size)}，{self.segments or 1} 个文件）")
         self.push(force=True)
     def _build_cmd(self, stream_url: str, out_pattern: str, fmt: str,
-                   split: bool, split_time: int, allow_any_ext: bool = False) -> list[str]:
+                   split: bool, split_time: int, allow_any_ext: bool = False,
+                   bsf: str = "") -> list[str]:
         cmd = [
             paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "info", "-nostats",
             "-progress", "pipe:2", "-y",
@@ -667,6 +759,8 @@ class RecordTask:
             "-flush_packets", "1",
         ]
         seg = ["-f", "segment", "-segment_time", str(split_time), "-reset_timestamps", "1"]
+        # 只有带视频轨的格式才需要（也是唯一会用到 bsf 的地方）
+        vbsf = ["-bsf:v", bsf] if bsf else []
         if fmt == "mp3":
             cmd += ["-map", "0:a", "-c:a", "libmp3lame", "-b:a", "192k"]
             cmd += seg + ["-segment_format", "mp3"] if split else ["-f", "mp3"]
@@ -675,16 +769,20 @@ class RecordTask:
             cmd += seg + ["-segment_format", "ipod"] if split else ["-f", "ipod"]
         elif fmt == "mkv":
             cmd += ["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-flags", "global_header"]
+            cmd += vbsf
             cmd += seg + ["-segment_format", "matroska"] if split else ["-f", "matroska"]
         elif fmt == "mp4":
             cmd += ["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy",
                     "-movflags", "+frag_keyframe+empty_moov"]
+            cmd += vbsf
             cmd += seg + ["-segment_format", "mp4"] if split else ["-f", "mp4"]
         elif fmt == "flv":
             cmd += ["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy"]
+            cmd += vbsf
             cmd += seg + ["-segment_format", "flv"] if split else ["-f", "flv"]
         else:  # ts
             cmd += ["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy"]
+            cmd += vbsf
             cmd += seg + ["-segment_format", "mpegts"] if split else ["-f", "mpegts"]
         cmd.append(out_pattern)
         return cmd

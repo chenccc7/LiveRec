@@ -1,3 +1,11 @@
+## v0.4.2 · 2026-12-02
+
+- **修正录出来的文件帧率元数据**：部分平台推流时把 H.264 SPS 的 VUI 写成 `2000/1`（按规范算 = 1000 fps）。ffmpeg 自己按时间戳显示 60 fps，但 MediaInfo / PotPlayer / Premiere / 剪映会照着 VUI 显示 1000 fps，导入后时长会算成十几小时。现在开录前探测一次（只读 1 个关键帧，约 0.3 秒），**仅当「h264 且 VUI > 120 fps」** 时给 ffmpeg 加 `-bsf:v h264_metadata=tick_rate=<真实帧率×2>`，把声明改写成真实帧率；正常流一条参数都不加。
+  - 注意 `tick_rate` 是直接写进 `time_scale` 的（`num_units_in_tick` 恒为 1），所以要写 60 fps 得传 **120**（传 60 会变成 30 fps）。
+  - 只处理 h264；HEVC 与纯音频格式（mp3 / m4a）不加该 bsf。
+- **弹幕新增颜色字段**：`jsonl` 每一行多一个 `color`（`0xRRGGBB`，`0` = 平台默认色）。抖音取 `ChatMessage.fullScreenTextColor`，B站取 `DANMU_MSG` 的 `info[0][3]`，斗鱼取 `chatmsg` 的 `col@=`；`data\danmaku\danmaku.db` 会自动补上 `color` 列（老库不用删）。
+- 卡片里的弹幕列表按颜色渲染：有颜色就按原色显示正文，`0` 时沿用默认样式。
+
 ## v0.4.1 · 2026-12-01
 
 - **保存格式、分段策略改为房间自己的属性**：新加直播间时从全局设置抄一份快照（保存格式 + 分段开关/时长），之后改全局设置不再影响已存在的房间，互相之间也不会串。
