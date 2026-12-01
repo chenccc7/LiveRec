@@ -91,6 +91,14 @@ def mark_interrupted(key: str) -> None:
                 _INTERRUPTED.pop(name, None)
 
 
+def last_interrupt_at(key: str) -> float:
+    """这个房间最近一次「分片没下完整」的时刻（墙钟），没有则 0。"""
+    if not key:
+        return 0.0
+    with _INTERRUPTED_LOCK:
+        return float(_INTERRUPTED.get(key) or 0.0)
+
+
 def interrupted_recent(key: str, within: float = 60.0) -> bool:
     if not key:
         return False

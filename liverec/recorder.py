@@ -992,8 +992,16 @@ class RecordTask:
             if not files:
                 return
             tail = files[-1]
+            broken_at = _hlsproxy.last_interrupt_at(self.url)
+            mtime = os.stat(tail).st_mtime
+            # 精确定位：中断发生时「正在写」的那个分片，它的修改时间必然贴着中断时刻；
+            # 上一个已写完的分片要早大约一个分片的时长。这样就不用靠「时长偏短」猜，
+            # 也不会把完整分片误删。
+            if broken_at and mtime < broken_at - 2.5:
+                return
             dur = self._shard_duration(tail)
-            # 只有「明显短于常规分片」的才算被截断；否则删的是完整分片，反而丢内容。
+            # 两个条件都要满足：贴中断时刻 + 明显短于常规分片。
+            # 只看时间会误删「刚写完但完整」的那一片（实测丢过 4.0 秒的完整片）。
             ref = max(self._shard_dur.values() or [0.0])
             if ref and dur >= ref * 0.9:
                 return
@@ -1269,7 +1277,7 @@ class RecordTask:
         force=True：这一场结束了，剩下的全部并成一个文件。
         """
         lock = getattr(self, "_shard_lock", None)
-        if lock is not None and not lock.acquire(blocking=False):
+        if lock is not None and not lock.acquire(blocking=bool(force)):
             # 另一个线程正在合并（收尾线程 vs 录制循环），这一轮跳过就行
             return
         # 合并大分片（2 GB 级、几百上千个文件）时磁盘会被占满，ffmpeg 那边可能
