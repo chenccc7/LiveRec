@@ -26,7 +26,6 @@ _binaries = [
 
 hiddenimports = (
     collect_submodules("uvicorn")
-    + collect_submodules("yt_dlp")
     + [
         "websockets",
         "websockets.legacy",
@@ -47,7 +46,7 @@ hiddenimports = (
         "liverec.manager",
         "liverec.recorder",
         "liverec.resolver",
-    "liverec.cookie_check",
+        "liverec.cookie_check",
         "liverec.douyin_sign",
         "liverec.desktop",
         "liverec.tray",
