@@ -33,6 +33,9 @@ _VUI_ALERT_FPS = 120.0
 # bsf 的 tick_rate 是直接写进 time_scale 的（num_units_in_tick 恒 1），
 # 所以想要 60fps 得传 120。实测：tick_rate=60 → 读回 30 fps，tick_rate=120 → 60 fps。
 _VUI_TICK_FALLBACK = 120
+# 只对这些平台做 VUI 探测：抖音推流端确实会把 60 帧标成 1000 帧，B站/斗鱼没见过，
+# 少探一次就少占一路连接、少零点几秒开录延迟。
+_VUI_PROBE_PLATFORMS = {"douyin"}
 
 # 录制过程中不会因为「多久没有新数据」而停止录制：
 # 只有 ffmpeg 自己退出时才会走到收尾。
@@ -582,20 +585,24 @@ class RecordTask:
         if not getattr(self, "_vui_checked", False):
             self._vui_checked = True
             self._vui_bsf = ""
-            codec, vui_fps, real_fps = await _probe_stream_vui(
-                target, self.platform, proxy=bool(proxy))
-            if codec == "h264" and vui_fps > _VUI_ALERT_FPS:
-                if 1.0 <= real_fps <= 130.0:
-                    tick = int(round(real_fps * 2))
-                else:
-                    tick = _VUI_TICK_FALLBACK
-                self._vui_bsf = f"h264_metadata=tick_rate={tick}"
-                log("INFO", f"{anchor} 流的帧率元数据有误（VUI 写的是 {vui_fps:.0f} fps，"
-                            f"实际约 {real_fps:.0f} fps），已按 {tick / 2:.0f} fps 改写")
-            elif codec == "h264":
-                log("INFO", f"{anchor} 帧率检查：VUI {vui_fps:.0f} fps / 实际 {real_fps:.0f} fps，无需修正")
-            elif codec:
-                log("INFO", f"{anchor} 视频编码 {codec}，跳过帧率元数据修正")
+            # 只有抖音见过「60 帧的流标成 1000 帧」；别的平台多探一次要多占一路连接、
+            # 多花零点几秒，收益不明确，就先只对抖音做（探针全程 try/except，失败无影响）。
+            if self.platform in _VUI_PROBE_PLATFORMS:
+                codec, vui_fps, real_fps = await _probe_stream_vui(
+                    target, self.platform, proxy=bool(proxy))
+                if codec == "h264" and vui_fps > _VUI_ALERT_FPS:
+                    if 1.0 <= real_fps <= 130.0:
+                        tick = int(round(real_fps * 2))
+                    else:
+                        tick = _VUI_TICK_FALLBACK
+                    self._vui_bsf = f"h264_metadata=tick_rate={tick}"
+                    log("INFO", f"{anchor} 流的帧率元数据有误（VUI 写的是 {vui_fps:.0f} fps，"
+                                f"实际约 {real_fps:.0f} fps），已按 {tick / 2:.0f} fps 改写")
+                elif codec == "h264":
+                    log("INFO", f"{anchor} 帧率检查：VUI {vui_fps:.0f} fps / "
+                                f"实际 {real_fps:.0f} fps，无需修正")
+                elif codec:
+                    log("INFO", f"{anchor} 视频编码 {codec}，跳过帧率元数据修正")
         cmd = self._build_cmd(target, out_pattern, fmt, split, split_time,
                               allow_any_ext=bool(proxy),
                               bsf=getattr(self, "_vui_bsf", ""))
@@ -696,7 +703,7 @@ class RecordTask:
             self._no_data = True
             self._no_data_streak += 1
             self._zero_streak += 1
-            self._discard_empty_files(out_dir, prefix)
+            _discard_empty_files(out_dir, prefix)
 
         await self._stop_danmaku()
         if self._stop.is_set():
