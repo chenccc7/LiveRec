@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
-from . import flvrec, paths, resolver
+from . import flvrec, huya_lines, paths, resolver
 from .hlsproxy import HlsProxy
 from .logbook import log
 
@@ -262,6 +262,9 @@ class RecordTask:
         self._flv_probed: set[str] = set()
         self._flv_note_logged = False
         self._flv_fmt_warned = False
+        self._last_verdict = ""       # 这一次连接的结束判定（eof/fast/fail/empty/stop）
+        self._line_hint_key = ""      # 上一次打过线路提示的 line_key（同一条线不重复打）
+        self._note_pending = False    # 这一次连接还没记账（任务被取消时由 _close_flv_sink 兜底）
     def snapshot(self) -> dict[str, Any]:
         if self.status == "recording" and self._live_since:
             self.elapsed = max(self.elapsed,
@@ -352,6 +355,9 @@ class RecordTask:
         self._flv_probed = set()
         self._flv_note_logged = False
         self._flv_fmt_warned = False
+        self._last_verdict = ""       # 这一次连接的结束判定（eof/fast/fail/empty/stop）
+        self._line_hint_key = ""      # 上一次打过线路提示的 line_key（同一条线不重复打）
+        self._note_pending = False    # 这一次连接还没记账（任务被取消时由 _close_flv_sink 兜底）
         self.size = 0
         self.size_text = "0 B"
         self.bitrate = ""
@@ -637,6 +643,7 @@ class RecordTask:
             self._last_line_key = str(info.get("line_key") or "")
             self.cdn = str(info.get("cdn") or "")
             self.format = str(info.get("format") or "")
+            self._note_pending = True
             flv = self._huya_pick_flv(info)
             if flv:
                 # FLV 长直连：自己读流、按时间戳去重，断连只换连接不换文件
@@ -644,10 +651,15 @@ class RecordTask:
                 self._last_line_key = str(flv.get("line_key") or self._last_line_key)
                 self.cdn = str(flv.get("cdn") or "")
                 self.format = "flv"
+                self._huya_log_hint()
                 await self._record_flv(info, self._flv_url)
             else:
                 # 没有 FLV 线路时才退回 ffmpeg 拉 HLS（direct：不经本地中转）
+                self._last_stream_url = str(info["record_url"])
+                self._huya_log_hint()
                 await self._record_once(info["record_url"], info.get("lines") or [], direct=True)
+
+            self._huya_note_run(info)
 
             if self._stop.is_set():
                 return
@@ -716,6 +728,64 @@ class RecordTask:
             self.push(force=True)
             await self._wait(2)
 
+    def _huya_log_hint(self) -> None:
+        """选中线路时打一句「这条地址历史上能连多久」，同一条线只打一次。"""
+        key = self._last_line_key
+        if not key or key == self._line_hint_key:
+            return
+        self._line_hint_key = key
+        log("INFO", f"{self.anchor or self.url} 虎牙选中 "
+                    f"{self.cdn or '?'}/{self.format or '?'}：{huya_lines.hint(key)}")
+
+    def _huya_room_number(self) -> str:
+        """档案里的房间号用平台房间号（不是内部 RID），排查时才对得上。"""
+        try:
+            from . import huya as huya_mod  # noqa: PLC0415
+
+            return str(huya_mod.room_id(self.url) or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _huya_verdict(self) -> str:
+        """把一次连接的结局归一成档案里的判定。"""
+        code = self._last_return_code
+        age = float(self._last_run_seconds or 0.0)
+        chunk = int(self._last_chunk_bytes or 0)
+        if self._stop.is_set():
+            return "stop"
+        if code == 0 and age >= _HUYA_MIN_WORKING_AGE:
+            return "eof"
+        if code == 0 and chunk >= _HUYA_QUICK_BYTES:
+            return "eof"
+        if chunk <= 0:
+            return "empty"
+        return "fast" if code == 0 else "fail"
+
+    def _huya_note_run(self, info: dict | None = None) -> None:
+        """把这次连接的时长记进线路档案（失败不影响录制）。"""
+        info = info or {}
+        key = self._last_line_key
+        if not key:
+            self._note_pending = False
+            return
+        try:
+            huya_lines.note(
+                key,
+                float(self._last_run_seconds or 0.0),
+                url=(self._flv_url if self.format == "flv" else self._last_stream_url)
+                    or str(info.get("record_url") or ""),
+                cdn=self.cdn,
+                fmt=self.format,
+                room=self._huya_room_number(),
+                quality=self.quality_actual or self.quality,
+                size=int(self._last_chunk_bytes or 0),
+                code=self._last_return_code,
+                verdict=self._huya_verdict(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("WARN", f"{self.anchor or self.url} 线路档案写入失败（不影响录制）：{exc}")
+        self._note_pending = False
+
     def _huya_reset_counters(self) -> None:
         self._huya_eof = 0
         self._huya_fast = 0
@@ -769,17 +839,22 @@ class RecordTask:
         active = huya_mod.line_identity(self._flv_url)
         host, port, path, ctype, _t = active
 
-        def rank(item: dict) -> int:
+        def rank(item: dict) -> tuple[float, int]:
+            # 先看档案里的战绩（分数高的先试），同分再按「像不像刚才那条」认领：
+            # 同一条线断连重来最省事，但一条历史只活半秒的线不该一直霸着位置。
+            weight = -huya_lines.score(str(item.get("line_key") or ""))
             ident = huya_mod.line_identity(str(item.get("url") or ""))
             if ident == active:
-                return 0
-            if (ident[0], ident[1]) == (host, port):
-                return 1
-            if ident[2] == path:
-                return 2
-            if ident[3] == ctype:
-                return 3
-            return 4
+                near = 0
+            elif (ident[0], ident[1]) == (host, port):
+                near = 1
+            elif ident[2] == path:
+                near = 2
+            elif ident[3] == ctype:
+                near = 3
+            else:
+                near = 4
+            return (weight, near)
 
         return min(streams, key=rank)
 
@@ -1016,6 +1091,9 @@ class RecordTask:
         self._flv_sink = None
         if sink is None:
             return
+        # 被 stop 打断时这一条连接的时长还没算过，先记下来给档案兜底用
+        session_seconds = (max(0.0, time.time() - self._live_since)
+                           if self._live_since else 0.0)
         sink.close()
         self._flv_remux_closed(sink)
         if self._live_since:
@@ -1029,6 +1107,16 @@ class RecordTask:
         if not sink.abort_empty():
             self.segments = sink.file_count
         self.push(force=True)
+        # 停止时会 cancel 掉录制任务，_run_huya 里那一行记账来不及执行；
+        # 这里补记一次（verdict=stop，只进明细，不参与平均）。
+        if self._note_pending:
+            if session_seconds > 0:
+                self._last_run_seconds = session_seconds
+            try:
+                self._huya_note_run()
+            except Exception as exc:  # noqa: BLE001
+                log("WARN", f"{self.anchor or self.url} 线路档案补记失败：{exc}")
+                self._note_pending = False
 
     async def _wait(self, seconds: float) -> None:
         try:

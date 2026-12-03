@@ -39,6 +39,7 @@ from .resolver import (
     _proxies,
     _quality_item,
 )
+from . import huya_lines
 
 # 一次签名的「可靠期」与「绝对失效期」（秒，从签发时刻算）。
 # 100 秒是官方播放器主动换签的点，125 秒是 CDN 关连接的上限。
@@ -539,6 +540,18 @@ def _line_key(room: str, cand: dict[str, Any]) -> str:
     return f"{room}|{cand.get('cdn')}|{cand.get('format')}|{cand.get('ratio') or 0}"
 
 
+
+def _by_history(room: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按线路历史战绩排（分数高的在前），同分保持原来的 CDN 优先级顺序。
+
+    档案里只有「这条地址历史上连着录了多久」，它跟 CDN 优先级是两回事：
+    优先级高的 CDN 也可能一直在几十秒后收线。稳定录得久的排前面，没试过的
+    按 `huya_lines.UNSEEN_SECONDS` 排中间，只录过几秒的沉到最后。
+    """
+    if len(candidates) <= 1:
+        return candidates
+    return sorted(candidates, key=lambda c: -huya_lines.score(_line_key(room, c)))
+
 def line_identity(url: str) -> tuple[str, int, str, str, str]:
     """一条线路的「身份」：CDN 域名、端口、媒体路径、凭据家族（ctype / t 通道）。
 
@@ -703,7 +716,8 @@ def resolve(url: str, quality_code: str = "OD", cookie: str = "", proxy: str = "
     # 先排开「最近确认拉不动」的线路（虎牙 403 是按线路来的，同一房间 TX 挂了 HS 还活着）；
     # 全都在黑名单里就忽略黑名单——总得试一条。
     healthy = [c for c in ordered if not _is_bad(_line_key(room, c))]
-    pool = healthy or ordered
+    # 再按档案里的「实际能连多久」排一遍（同分保持上面的 CDN 优先级顺序）
+    pool = _by_history(room, healthy or ordered)
     chosen = pool[0]
     if probe:
         for candidate in pool[:PROBE_LIMIT]:
