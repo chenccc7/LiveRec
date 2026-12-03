@@ -37,7 +37,7 @@ import httpx
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
-LABELS = {"douyin": "抖音", "bilibili": "B站", "douyu": "斗鱼"}
+LABELS = {"douyin": "抖音", "bilibili": "B站", "douyu": "斗鱼", "huya": "虎牙"}
 
 # 进程内缓存「已确认登录」的结果：抖音会轮换 sessionid，同一份 Cookie 连点几次检测会被判未登录，
 # 缓存下来避免绿→蓝来回跳。
@@ -246,6 +246,14 @@ async def _check_douyin(cli: httpx.AsyncClient, parsed: dict[str, str]) -> dict[
                    "这种情况通常是接口改版，录制时仍会带着这份 Cookie 去取流。")
 
 
+async def _check_huya(parsed: dict[str, str]) -> dict[str, Any]:
+    """虎牙不需要 Cookie：官方校验接口现在只回 ``returnCode=0``、不带用户信息，
+    没法判断登录态，所以不做检测（2026-12 起）。"""
+    _ = parsed
+    return _result("huya", "login", True, "虎牙无需 Cookie",
+                   "虎牙可直接录制最高画质，无需使用 Cookie。")
+
+
 async def _check_reach(cli: httpx.AsyncClient, platform: str, parsed: dict[str, str],
                       proxy: str = "") -> dict[str, Any]:
     """斗鱼没有公开的登录态接口：做必备字段 + 站点连通性校验。"""
@@ -270,6 +278,11 @@ async def check_cookie(platform: str, cookie: str, proxy: str = "") -> dict[str,
     platform = (platform or "").strip().lower()
     if platform not in LABELS:
         return _result(platform or "?", "format", False, f"不认识的平台：{platform}")
+    if platform == "huya":
+        # 虎牙官方校验接口只回 returnCode=0、不带用户信息，判断不出登录态；
+        # 而且虎牙不登录也能直接录最高画质，索性不做检测。
+        return _result("huya", "login", True, "虎牙无需 Cookie",
+                       "虎牙可直接录制最高画质，无需使用 Cookie。")
 
     raw = (cookie or "").strip()
     if not raw:
@@ -300,6 +313,8 @@ async def check_cookie(platform: str, cookie: str, proxy: str = "") -> dict[str,
                 result = await _check_douyin(cli, parsed)
             elif platform == "douyu":
                 result = await _check_douyu(cli, parsed)
+            elif platform == "huya":
+                result = await _check_huya(parsed)
             else:
                 result = await _check_reach(cli, platform, parsed, proxy)
     except Exception as exc:  # noqa: BLE001 - 网络类错误统一兜底

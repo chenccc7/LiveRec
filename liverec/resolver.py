@@ -25,6 +25,7 @@ PLATFORMS = {
     "douyin": {"label": "抖音", "color": "#ff4d6a"},
     "bilibili": {"label": "B站", "color": "#38bdf8"},
     "douyu": {"label": "斗鱼", "color": "#ff7a45"},
+    "huya": {"label": "虎牙", "color": "#ff9f1c"},
     "custom": {"label": "自定义", "color": "#94a3b8"},
 }
 
@@ -37,6 +38,8 @@ def detect_platform(url: str) -> str:
         return "bilibili"
     if "douyu.com" in u:
         return "douyu"
+    if "huya.com" in u:
+        return "huya"
     if u.endswith(".m3u8") or u.endswith(".flv"):
         return "custom"
     return "unknown"
@@ -317,6 +320,33 @@ def _resolve_douyu(url: str, quality_code: str, cookie: str, proxy: str) -> dict
     if rate not in ("0", ""):
         result["quality_note"] = f"斗鱼按所选档位取流（rate={rate}，{requested}）"
     return result
+
+
+_HUYA_NOTE = ("虎牙按所选档位就近挑 CDN 线路；「蓝光20M / 2K HDR」这类高档位只有主播推了才会出现")
+
+
+def _huya_qualities(url: str, cookie: str, proxy: str) -> dict[str, Any]:
+    """虎牙可选画质（顺带把房间信息带回来，省一次请求）。"""
+    from . import huya as huya_mod  # noqa: PLC0415 - 只在虎牙分支里用
+
+    data = huya_mod.qualities(url, cookie, proxy)
+    return {
+        "qualities": [it for it in (data.get("qualities") or []) if isinstance(it, dict)],
+        "anchor": str(data.get("anchor") or ""),
+        "title": str(data.get("title") or ""),
+        "isLive": bool(data.get("isLive")),
+        "note": str(data.get("note") or "") or _HUYA_NOTE,
+        "error": str(data.get("error") or ""),
+    }
+
+
+def _resolve_huya(url: str, quality_raw: str, cookie: str, proxy: str) -> dict[str, Any]:
+    """虎牙取流：抗串签名 + 多 CDN 候选（HLS 优先，FLV 兜底）。"""
+    from . import huya as huya_mod  # noqa: PLC0415
+
+    info = huya_mod.resolve(url, quality_raw or "原画", cookie, proxy)
+    info.setdefault("quality", quality_raw)
+    return info
 
 
 _BILI_QN = {"OD": "10000", "BD": "400", "UHD": "250", "HD": "150", "SD": "80", "LD": "80"}
@@ -847,6 +877,13 @@ def _blocking_qualities(url: str, platform: str, cookie: str, proxy: str) -> dic
         info["title"] = str(room.get("title") or "")
         info["isLive"] = room.get("status") == 2
         info["note"] = "抖音按 flv 轨道分档：原画需要登录 Cookie"
+    elif platform == "huya":
+        data = _huya_qualities(url, cookie, proxy)
+        info["qualities"] = data["qualities"]
+        info["anchor"] = data["anchor"]
+        info["title"] = data["title"]
+        info["isLive"] = data["isLive"]
+        info["note"] = data["note"]
     else:
         return {"ok": False, "platform": platform, "error": "暂不支持该平台的可选画质查询"}
     if not info["qualities"]:
@@ -959,6 +996,10 @@ def _blocking_resolve(
             info = _resolve_douyu(url, _name_to_quality(quality_raw) or quality_code, cookie, proxy)
         elif platform == "bilibili":
             info = _resolve_bilibili(url, quality_code, cookie, proxy)
+        elif platform == "huya":
+            # 虎牙的画质是「原画（蓝光20M）」这种带码率的原文，不能归一成六档码
+            info = _resolve_huya(url, quality_raw or _QUALITY_LABEL.get(quality_code, "原画"),
+                                 cookie, proxy)
         else:
             raise ResolveError(f"暂不支持的平台链接：{url}")
     finally:
@@ -985,6 +1026,16 @@ def _blocking_resolve(
         "lines": info.get("lines") or [],
         "quality_note": info.get("quality_note") or "",
         "quality_actual": info.get("quality_actual") or "",
+        # 虎牙专用：线路标识（拉不动就拉黑几分钟）、签名租约（中转续签时参考）
+        "line_key": info.get("line_key") or "",
+        # 这条地址的历史战绩（录多久），录制端写日志 / 以后挑线用
+        "cdn": info.get("cdn") or "",
+        "format": info.get("format") or "",
+        # 虎牙专用：这一轮解析出来的全部候选（含每条 CDN 的 FLV 地址），供录制端
+        # 按「域名 + 端口 + 路径 + 凭据家族」认领原线路、直连 FLV 长连接。
+        "streams": info.get("streams") or [],
+        "refresh_at": info.get("refresh_at") or 0,
+        "expire_at": info.get("expire_at") or 0,
     }
 
 
@@ -1029,7 +1080,9 @@ async def resolve(
     # 是同一档，就用用户选的那个名字回填，这样 URL_config.ini 记的是真实档位。
     raw = (quality_zh or "").strip()
     actual = str(info.get("quality_actual") or "").strip()
-    if raw and actual and _name_to_quality(raw) == _name_to_quality(actual):
+    # 只在用户给的档位名更具体时才回填：虎牙的「原画」会被平台细化成
+    # 「原画（蓝光20M）」，反过来用笼统的「原画」覆盖就丢了码率信息。
+    if raw and actual and _name_to_quality(raw) == _name_to_quality(actual) and len(raw) > len(actual):
         info["quality_actual"] = raw
     info["platform"] = platform
     return info

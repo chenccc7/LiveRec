@@ -53,10 +53,13 @@ hiddenimports = (
         "liverec.config",
         "liverec.logbook",
         "liverec.paths",
+        "liverec.huya",
+        "liverec.flvrec",
         "liverec.danmaku.base",
         "liverec.danmaku.bilibili",
         "liverec.danmaku.douyu",
         "liverec.danmaku.douyin",
+        "liverec.danmaku.huya",
         "liverec.danmaku.proto",
         "liverec.danmaku.proto.douyin_pb2",
     ]

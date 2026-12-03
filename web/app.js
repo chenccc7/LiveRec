@@ -9,6 +9,7 @@ const PLAT = {
   douyin:   { name: '抖音', cls: 'douyin',   color: '#fe2c55' },
   bilibili: { name: 'B站',  cls: 'bilibili', color: '#00a1d6' },
   douyu:    { name: '斗鱼', cls: 'douyu',    color: '#ff6d00' },
+  huya:     { name: '虎牙', cls: 'huya',     color: '#ff9f1c' },
   custom:   { name: '自定义', cls: 'douyu',  color: '#6b7280' },
   unknown:  { name: '未知', cls: 'douyu',    color: '#6b7280' }
 };
@@ -37,11 +38,8 @@ const STATUS_TEXT = {
 const QUALITIES = ['原画', '蓝光', '超清', '高清', '标清', '流畅'];
 const FORMATS = [
   ['ts', 'TS（边录边写，最稳）'],
-  ['mkv', 'MKV（多轨，兼容好）'],
-  ['flv', 'FLV（原始封装）'],
-  ['mp4', 'MP4（分片写入）'],
-  ['mp3', 'MP3 音频'],
-  ['m4a', 'M4A 音频']
+  ['flv', 'FLV（虎牙专用）'],
+  ['mp4', 'MP4（分片写入）']
 ];
 const DM_TEXT = {
   on: '同步中', off: '未开启',
@@ -328,6 +326,10 @@ function renderFooter() {
   if (foot[1]) foot[1].textContent = `保存目录 ${S.settings.saveRoot || 'downloads/'}`;
   if (foot[2]) foot[2].textContent = `监听 ${location.host}`;
   if (foot[3]) foot[3].textContent = `LiveRec v${S.version || '0.1.0'} · core v4.0.7`;
+
+  // 左上角标题旁的版本号也跟着后端实际版本走（以前写死 v0.2.0）
+  const brandVer = document.querySelector('.brand .ver');
+  if (brandVer) brandVer.textContent = `v${S.version || '0.1.0'}`;
 
   const head = $$('.logs-head span').find(el => /logs[\\/]|\.log/.test(el.textContent));
   if (head) head.textContent = S.logPath ? shortPath(S.logPath) : 'logs/';
@@ -640,7 +642,7 @@ function renderAll() {
   if (!S.rooms.length) {
     grid.innerHTML = `<div class="empty" style="grid-column:1/-1;text-align:center;padding:64px 0;color:#5b6579;line-height:2">
       <div style="font-size:15px;color:#8b95a8">还没有添加直播间</div>
-      <div>点右上角「添加直播间」粘贴地址即可，支持抖音 / B站 / 斗鱼</div>
+      <div>点右上角「添加直播间」粘贴地址即可，支持抖音 / B站 / 斗鱼 / 虎牙</div>
     </div>`;
     return;
   }
@@ -1252,7 +1254,7 @@ if (saveBtn) {
 }
 
 /* ── Cookie 有效性检测 ─────────────────────────────── */
-const CK_LABEL = { douyin: '抖音', bilibili: 'B站', douyu: '斗鱼' };
+const CK_LABEL = { douyin: '抖音', bilibili: 'B站', douyu: '斗鱼', huya: '虎牙' };
 
 function paintCookieChip(platform, result) {
   const chip = document.querySelector(`[data-ckout="${platform}"]`);
@@ -1302,10 +1304,16 @@ function openSettings() {
   const st = S.settings;
   const cookieKeys = [
     ['douyin', '抖音 cookie'], ['bilibili', 'B站 cookie'],
-    ['douyu', '斗鱼 cookie']
+    ['douyu', '斗鱼 cookie'], ['huya', '虎牙 cookie']
   ];
   const cookieFields = cookieKeys.map(([k, label]) => {
     const c = S.cookies[k] || {};
+    if (k === 'huya') {
+      const huyaTip = '虎牙可直接录制最高画质，无需使用 Cookie';
+      return `<label class="fld ckfld"><span>${label}</span>
+        <textarea data-ck="${k}" rows="2" placeholder="${huyaTip}" spellcheck="false"></textarea>
+        <em class="ckout" data-ckout="${k}" style="color:#7b8698">${huyaTip}</em></label>`;
+    }
     const ph = c.set ? `已保存：${c.masked}（留空则不修改）` : '未设置';
     const known = S.cookieState[k];
     const chip = known
@@ -1353,7 +1361,7 @@ function openSettings() {
 
         ${cookieFields}
       </div>
-      <div class="hint-line">三个平台的取流与弹幕都已内置（抖音 / B站 / 斗鱼）。「检测」只做验证、不会保存，保存请点右下角。</div>
+      <div class="hint-line">四个平台的取流与弹幕都已内置（抖音 / B站 / 斗鱼 / 虎牙）。「检测」只做验证、不会保存，保存请点右下角。</div>
     </div>
     <div class="mfoot">
       <span style="color:#5b6579;font-size:12px">保存后立即生效，正在录制的房间不受影响</span>

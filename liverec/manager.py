@@ -11,7 +11,7 @@ from typing import Any, Callable
 from . import paths, resolver
 from .config import Config, parse_url_config, write_url_config
 from .logbook import log
-from .recorder import RecordTask
+from .recorder import PLATFORM_LABEL, RecordTask
 
 
 def _fallback_name(url: str, platform: str) -> str:
@@ -72,12 +72,12 @@ class Manager:
                 log("INFO", f"已从 URL_config.ini 导入 {len(rooms)} 个直播间")
         kept = []
         for room in rooms:
-            # 虎牙在这一版整体移除：老房间留着只会每次启动都报「无法识别的平台」，
-            # 这里直接丢掉并记一条日志，让用户知道为什么卡片不见了。
+            # 老版本里虎牙房间会被丢掉；现在重新支持虎牙，这里只把过去的
+            # 「已停用」标记清掉，让它照常参与开播检测。
             if "huya.com" in str(room.get("url") or "").lower():
-                log("INFO", f"{room.get('anchor') or room.get('url')} 是虎牙直播间，"
-                            f"本版本已不再支持虎牙，已从列表移除")
-                continue
+                if room.get("enabled") is False:
+                    room["enabled"] = True
+                log("INFO", f"{room.get('anchor') or room.get('url')} 是虎牙直播间，已恢复自动检测")
             kept.append(room)
         rooms = kept
         for room in rooms:
@@ -169,7 +169,7 @@ class Manager:
             raise ValueError("直播间地址不能为空")
         platform = resolver.detect_platform(url)
         if platform == "unknown":
-            raise ValueError("暂不支持该链接，目前支持抖音 / B站 / 斗鱼")
+            raise ValueError("暂不支持该链接，目前支持抖音 / B站 / 斗鱼 / 虎牙")
         disabled = resolver.platform_disabled_reason(platform)
         if disabled:
             raise ValueError(disabled)
@@ -487,8 +487,7 @@ class Manager:
                     "id": rid,
                     "url": room.get("url"),
                     "platform": resolver.detect_platform(room.get("url", "")),
-                    "platformLabel": {"douyin": "抖音", "bilibili": "B站",
-                                      "douyu": "斗鱼"}.get(
+                    "platformLabel": PLATFORM_LABEL.get(
                         resolver.detect_platform(room.get("url", "")), "其它"),
                     "quality": room.get("quality"),
                     "anchor": room.get("anchor") or "",

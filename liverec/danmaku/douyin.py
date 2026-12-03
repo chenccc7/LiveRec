@@ -21,6 +21,7 @@ import httpx
 import websockets
 
 from .. import paths
+from .base import _is_transient_close
 from ..logbook import log
 from .proto import douyin_pb2 as pb
 
@@ -314,7 +315,12 @@ class DouyinDanmaku:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 长连任何异常都重试
-                log("WARN", f"[弹幕/抖音] 连接中断：{type(exc).__name__}: {exc}")
+                if _is_transient_close(exc) or "主动重连" in str(exc):
+                    # 服务端按空闲时长收线、或看门狗判定半死连接，都属于正常重连
+                    log("INFO", f"[弹幕/抖音] 连接结束"
+                                f"（这次连了 {int(time.time() - started)} 秒），自动重连")
+                else:
+                    log("WARN", f"[弹幕/抖音] 连接中断：{type(exc).__name__}: {exc}")
                 if time.time() - started > 120:
                     # 连了很久才被掐：说明是服务端主动断，立刻重连，少丢弹幕
                     delay = 0.8

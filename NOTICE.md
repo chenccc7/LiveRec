@@ -30,6 +30,7 @@ LiveRec 控制台（下称「本项目」）自身源码按 MIT 协议发布。�
 | [ihmily/DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder) | MIT | 抖音 `webcast/room/web/enter` 取流链路与签名思路、B站 `getRoomPlayInfo` 取流、斗鱼 `getEncryption` + `getH5PlayV1`、`URL_config.ini` 的配置风格 |
 | [xfgryujk/blivedm](https://github.com/xfgryujk/blivedm) | MIT | B站弹幕 WebSocket 的包头格式与 `getDanmuInfo` 鉴权流程 |
 | [wbt5/real-url](https://github.com/wbt5/real-url) | MIT | 各平台房间号解析与链接形态 |
+| [biliup/biliup](https://github.com/biliup/biliup) | MIT | 虎牙弹幕 TARS 注册包（`RegisterReq` / `RegisterGroupReq`）与推送解包思路 |
 
 抖音的 `douyin_pb2.py` 由项目内 `douyin.proto` 用 `grpcio-tools` 重新生成；`.proto` 是按公开的推送格式整理，不包含任何平台源码。
 
@@ -38,7 +39,7 @@ LiveRec 控制台（下称「本项目」）自身源码按 MIT 协议发布。�
 - 任何平台账号、密码或 Cookie。`data\config\config.ini` 里的 Cookie 由使用者自己填写，仓库与发布包里对应的字段一律为空。
 - 任何直播间录像、弹幕记录或截图（`docs\` 下的界面截图由本项目作者在自己的机器上录制，内容为公开的直播画面）。
 - 任何已构建的二进制产物。`dist\`、`build\`、`data\`、`*.zip`、`*.exe` 都在 `.gitignore` 里，发布包只通过 GitHub Releases 提供。
-- 虎牙相关的任何代码。v0.4.0 起虎牙取流、弹幕与分片合并实现已整体移除，本仓库不再包含该平台的实现或参考代码。
+- 虎牙平台本身的任何账号、Cookie 或推流地址。虎牙取流与弹幕是按公开协议自行实现的（`liverec/huya.py`、`liverec/danmaku/huya.py`），不包含第三方源码拷贝。
 
 ## 四、许可与声明
 

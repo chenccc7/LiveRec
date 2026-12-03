@@ -17,7 +17,7 @@ SEC_COOKIE = "Cookie"
 
 # 上游的「键名」里带可选取值，直接当键名用
 K_QUALITY = "原画|超清|高清|标清|流畅"
-K_FORMAT = "视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频"
+K_FORMAT = "视频保存格式ts|flv|mp4"
 # 弹幕明细（jsonl）落盘位置；留空 = 跟着录像目录走（<录像目录>/danmaku/）
 K_DANMAKU_ROOT = "弹幕保存路径(不填则跟随视频目录)"
 # 自定义 ffmpeg.exe 路径；留空 = 用内置（bin/ffmpeg.exe）或 PATH 里的那个
@@ -53,12 +53,13 @@ QUALITY_CODES = {
     "流畅": "LD",
 }
 
-FORMATS = ["ts", "mkv", "flv", "mp4", "mp3", "m4a"]
+FORMATS = ["ts", "flv", "mp4"]
 
 COOKIE_KEYS = {
     "douyin": "抖音cookie",
     "bilibili": "b站cookie",
     "douyu": "斗鱼cookie",
+    "huya": "虎牙cookie",
 }
 
 
@@ -131,9 +132,19 @@ class Config:
         return QUALITY_CODES.get(quality or self.quality(), "OD")
 
     def save_format(self) -> str:
-        fmt = (self.raw(SEC_REC, K_FORMAT, "flv") or "flv").strip().lower()
-        # 历史配置里写的是「mp3音频 / m4a音频」，对内统一成 mp3 / m4a
-        fmt = {"mp3音频": "mp3", "m4a音频": "m4a"}.get(fmt, fmt)
+        fmt = (self.raw(SEC_REC, K_FORMAT, "") or "").strip().lower()
+        if not fmt:
+            # 老版本把支持的格式列表写在键名里（…ts|mkv|flv|mp4|mp3音频|m4a音频），
+            # 键名变了以后按新键读不到，这里按前缀兜一下，别让用户的设置悄悄失效。
+            with self._lock:
+                for key in self.cp.options(SEC_REC) if self.cp.has_section(SEC_REC) else []:
+                    if key.startswith("视频保存格式"):
+                        fmt = (self.cp.get(SEC_REC, key) or "").strip().lower()
+                        break
+        if not fmt:
+            fmt = "flv"
+        # 历史配置里写的是「mp3音频 / m4a音频」，这两个格式已经不再支持
+        fmt = {"mp3音频": "ts", "m4a音频": "ts", "mkv": "ts", "mp3": "ts", "m4a": "ts"}.get(fmt, fmt)
         return fmt if fmt in FORMATS else "flv"
 
     def split_enabled(self) -> bool:
@@ -207,6 +218,15 @@ class Config:
                 self.cp.add_section(SEC_REC)
                 changed = True
             wanted = {key: default for key, default in REC_KEYS}
+            # 「视频保存格式…」的键名里带着当时支持的格式列表：格式收窄后键名变了，
+            # 老配置在这里先做一次迁移，别直接当无用键删掉。
+            legacy = [k for k in self.cp.options(SEC_REC)
+                      if k.startswith("视频保存格式") and k != K_FORMAT]
+            if legacy and not self.cp.has_option(SEC_REC, K_FORMAT):
+                old = (self.cp.get(SEC_REC, legacy[0]) or "").strip().lower()
+                mapped = {"ts": "ts", "flv": "flv", "mp4": "mp4"}.get(old, "ts")
+                self.cp.set(SEC_REC, K_FORMAT, mapped)
+                changed = True
             for key in list(self.cp.options(SEC_REC)):
                 if key not in wanted:
                     self.cp.remove_option(SEC_REC, key)

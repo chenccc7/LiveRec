@@ -74,14 +74,6 @@ def set_ffmpeg_path(path: str) -> str:
     return ffmpeg_exe()
 
 
-def ffmpeg_path_override() -> str:
-    return _FFMPEG_OVERRIDE
-
-
-def ffmpeg_ok(path: str | None = None) -> bool:
-    return bool(path) and os.path.isfile(path or "")
-
-
 def ffmpeg_exe() -> str:
     if _FFMPEG_OVERRIDE and os.path.isfile(_FFMPEG_OVERRIDE):
         return _FFMPEG_OVERRIDE

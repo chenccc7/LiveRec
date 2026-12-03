@@ -28,17 +28,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS danmaku (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id   TEXT,
-    platform     TEXT,
-    room_key     TEXT,
     ts_ms        INTEGER,
     offset_ms    INTEGER,
     type         TEXT,
     user_id      TEXT,
     nickname     TEXT,
     content      TEXT,
-    gift_name    TEXT,
-    gift_count   INTEGER,
-    repeat       INTEGER,
     color        INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_danmaku_session ON danmaku(session_id);
@@ -59,6 +54,14 @@ class DanmakuStore:
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(danmaku)")}
         if "color" not in cols:
             self._conn.execute("ALTER TABLE danmaku ADD COLUMN color INTEGER DEFAULT 0")
+        # 更老的库还带着 platform/room_key/gift_name/gift_count/repeat 这几列，
+        # 现在弹幕行不再写它们，直接删掉，别让旧库留一堆永远为 NULL 的列
+        for name in ("platform", "room_key", "gift_name", "gift_count", "repeat"):
+            if name in cols:
+                try:
+                    self._conn.execute(f"ALTER TABLE danmaku DROP COLUMN {name}")
+                except sqlite3.Error:
+                    pass
         self._conn.commit()
 
     def start_session(self, session_id: str, platform: str, room_key: str,
@@ -80,17 +83,16 @@ class DanmakuStore:
             )
             self._conn.commit()
 
-    def insert(self, session_id: str, platform: str, room_key: str, row: dict) -> None:
+    def insert(self, session_id: str, row: dict) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO danmaku(session_id, platform, room_key, ts_ms, offset_ms, type,"
-                " user_id, nickname, content, gift_name, gift_count, repeat, color)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO danmaku(session_id, ts_ms, offset_ms, type,"
+                " user_id, nickname, content, color)"
+                " VALUES (?,?,?,?,?,?,?,?)",
                 (
-                    session_id, platform, room_key, row.get("ts_ms", 0), row.get("offset_ms", 0),
-                    row.get("type", "chat"), row.get("user_id", ""), row.get("nickname", ""),
-                    row.get("content", ""), row.get("gift_name", ""),
-                    int(row.get("gift_count") or 0), int(row.get("repeat") or 0),
+                    session_id, row.get("ts_ms", 0), row.get("offset_ms", 0),
+                    row.get("type", "chat"), row.get("user_id", ""),
+                    row.get("nickname", ""), row.get("content", ""),
                     int(row.get("color") or 0),
                 ),
             )
@@ -120,6 +122,24 @@ def _safe_name(text: str) -> str:
     bad = '\\/:*?"<>|\r\n\t'
     out = "".join("_" if ch in bad else ch for ch in (text or "")).strip(" .")
     return out or "未知主播"
+
+
+# 这些异常都表示「连接被对端关掉 / 读不到了」。平台会按空闲时长或会话时长
+# 主动收线（虎牙几分钟一次、B 站同样、斗鱼 120 秒没心跳就掐），属于弹幕
+# 服务的常态，不是故障：按可恢复处理，静默重连，不当成错误上报。
+_TRANSIENT_CLOSE = {
+    "ConnectionClosedError", "ConnectionClosedOK", "ConnectionClosed",
+    "ConnectionError", "ConnectionResetError", "ConnectionAbortedError",
+    "IncompleteReadError", "TimeoutError", "OSError", "EOFError",
+}
+
+
+def _is_transient_close(exc: BaseException) -> bool:
+    """连接被对端关闭之类的可恢复异常？"""
+    for klass in type(exc).__mro__:
+        if klass.__name__ in _TRANSIENT_CLOSE:
+            return True
+    return False
 
 
 class DanmakuSession:
@@ -183,15 +203,6 @@ class DanmakuSession:
         self._part_started = False
         os.makedirs(self._folder, exist_ok=True)
 
-    def switch_part(self, index: int) -> None:
-        """录制端发布第 index 个视频成品后调用：后续弹幕写进同编号的文件。
-
-        index 与视频的 partNNN 一一对应，所以一场录完两边段数相同。
-        """
-        if not self.external_parts or index < 0 or index == self.seg_index:
-            return
-        self._rotate(index)
-
     # ---------- 生命周期 ----------
     async def start(self) -> None:
         import asyncio
@@ -207,24 +218,36 @@ class DanmakuSession:
     async def _run(self) -> None:
         import asyncio
 
-        backoff = 3
+        backoff = 1.0
         while self.status != "stopped":
+            started = time.time()
+            self.status = "live"
             try:
-                self.status = "live"
                 await self.client.run(self.emit)
                 self.status = "closed"
             except asyncio.CancelledError:
                 self.status = "stopped"
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 self.status = "retry"
-                log("WARN", f"[弹幕] {self.anchor} 连接中断：{type(exc).__name__}: {exc}")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
-                continue
+                if _is_transient_close(exc):
+                    # 服务端收线是常态：只留一条 INFO，不说「中断」，
+                    # 免得一次正常的周期重连看起来像故障。
+                    log("INFO", f"[弹幕] {self.anchor} 连接被服务端收线"
+                                f"（这次连了 {int(time.time() - started)} 秒），自动重连")
+                else:
+                    log("WARN", f"[弹幕] {self.anchor} 连接中断：{type(exc).__name__}: {exc}")
             if self.status == "stopped":
                 break
+            # 连得够久（≥60 秒）只是服务端周期性收线，立刻重连；
+            # 刚连上就断才指数退避，避免对着故障端口空转。
+            if time.time() - started >= 60:
+                backoff = 1.0
+            else:
+                backoff = min(max(backoff, 1.0) * 2, 60.0)
             await asyncio.sleep(backoff)
+            if self.status != "stopped":
+                self.status = "live"
 
     async def stop(self) -> None:
         self.status = "stopped"
@@ -250,17 +273,12 @@ class DanmakuSession:
         ts_ms = int(now * 1000)
         row = {
             "session_id": self.session_id,
-            "platform": self.platform,
-            "room_id": self.room_key,
             "ts_ms": ts_ms,
             "offset_ms": int((now - self._t0) * 1000),
             "type": evt.get("type", "chat"),
             "user_id": str(evt.get("user_id") or ""),
             "nickname": evt.get("nickname") or "",
             "content": evt.get("content") or "",
-            "gift_name": evt.get("gift_name") or "",
-            "gift_count": int(evt.get("gift_count") or 0),
-            "repeat": int(evt.get("repeat") or 0),
             # 弹幕颜色 0xRRGGBB；0 = 平台默认色（白色），前端按默认渲染
             "color": int(evt.get("color") or 0) & 0xFFFFFF,
         }
@@ -284,7 +302,7 @@ class DanmakuSession:
         except OSError:
             pass
         try:
-            STORE.insert(self.session_id, self.platform, self.room_key, row)
+            STORE.insert(self.session_id, row)
             if self.count % 40 == 0:
                 STORE.commit()
         except sqlite3.Error:
@@ -302,11 +320,13 @@ def create_client(platform: str, url: str, cookie: str = ""):
     from .bilibili import BilibiliDanmaku
     from .douyu import DouyuDanmaku
     from .douyin import DouyinDanmaku
+    from .huya import HuyaDanmaku
 
     makers = {
         "bilibili": BilibiliDanmaku,
         "douyu": DouyuDanmaku,
         "douyin": DouyinDanmaku,
+        "huya": HuyaDanmaku,
     }
     maker = makers.get(platform)
     if maker is None:

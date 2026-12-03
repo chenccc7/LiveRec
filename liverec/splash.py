@@ -14,7 +14,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import paths
+from . import __version__, paths
 
 _HTML = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8" />
@@ -52,7 +52,7 @@ _HTML = """<!DOCTYPE html>
     <div class="bar"><i id="p"></i></div>
     <div class="tip" id="t">正在启动程序…</div>
   </div>
-  <div class="ver">v0.2.0 · core v4.0.7</div>
+  <div class="ver">v__VERSION__ · core v4.0.7</div>
 <script>
   const p = document.getElementById('p'), t = document.getElementById('t');
   let target = 8, shown = 8, jumping = false;
@@ -82,6 +82,9 @@ _HTML = """<!DOCTYPE html>
 </script>
 </body></html>
 """
+
+# 启动画面上的版本号跟着程序版本走（以前是写死的 v0.2.0）
+_HTML = _HTML.replace("__VERSION__", __version__)
 
 
 class _Handler(BaseHTTPRequestHandler):

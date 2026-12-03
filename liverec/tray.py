@@ -206,13 +206,6 @@ class Tray:
             return "还没有直播间"
         return f"录制中 {rec} 路 · 等待 {wait} 路 · 共 {total} 路"
 
-    def _unattended_label(self, *_args) -> str:
-        try:
-            on = bool(self.controller.unattended())
-        except Exception:
-            on = False
-        return f"无人值守：{'开启' if on else '关闭'}"
-
     def _tooltip(self) -> str:
         label = self._label()
         return f"LiveRec 控制台 · {label}" if label != "还没有直播间" else "LiveRec 控制台"
