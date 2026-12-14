@@ -148,7 +148,8 @@ class DanmakuSession:
     def __init__(self, client, platform: str, room_key: str, anchor: str,
                  video_dir: str, room_id: str, on_event: Callable[[dict], None],
                  danmaku_dir: str = "", segment_seconds: int = 0,
-                 external_parts: bool = False):
+                 external_parts: bool = False,
+                 position: Callable[[], int] | None = None):
         self.client = client
         self.platform = platform
         self.room_key = room_key
@@ -183,6 +184,10 @@ class DanmakuSession:
         self.count = 0
         self.status = "connecting"
         self._t0 = time.time()
+        # 可选的外部时钟：返回「当前已录内容的媒体位置（毫秒）」。
+        # 虎牙 FLV 用视频自己的时间戳算 offset，避免 CDN 缓冲导致整体偏移。
+        self.position = position
+        self._last_pos = 0
         self._task = None
 
     def _part_path(self, index: int) -> str:
@@ -267,6 +272,23 @@ class DanmakuSession:
         else:
             log("INFO", f"[弹幕] {self.anchor} 已停止，本次共 {self.count} 条 → {self.jsonl_path}")
 
+    def _offset_ms(self, now: float) -> int:
+        """这条弹幕对应视频里的第几毫秒。
+
+        有外部时钟（虎牙 FLV）就按视频自己的媒体时间戳走，只允许前进；
+        没有（ffmpeg 拉流的平台）就退回墙钟，从这场开录算起。
+        """
+        if self.position is None:
+            return int((now - self._t0) * 1000)
+        try:
+            pos = int(self.position())
+        except Exception:  # noqa: BLE001
+            pos = 0
+        if pos < self._last_pos:
+            pos = self._last_pos
+        self._last_pos = pos
+        return pos
+
     # ---------- 事件 ----------
     def emit(self, evt: dict[str, Any]) -> None:
         now = time.time()
@@ -274,7 +296,7 @@ class DanmakuSession:
         row = {
             "session_id": self.session_id,
             "ts_ms": ts_ms,
-            "offset_ms": int((now - self._t0) * 1000),
+            "offset_ms": self._offset_ms(now),
             "type": evt.get("type", "chat"),
             "user_id": str(evt.get("user_id") or ""),
             "nickname": evt.get("nickname") or "",
@@ -282,7 +304,7 @@ class DanmakuSession:
             # 弹幕颜色 0xRRGGBB；0 = 平台默认色（白色），前端按默认渲染
             "color": int(evt.get("color") or 0) & 0xFFFFFF,
         }
-        # 到了下一段就换文件：offset_ms 是从这场开录算起的，除以分段时长就是段号
+        # 到了下一段就换文件：offset_ms 是视频里的位置，除以分段时长就是段号
         if self.segment_seconds > 0 and not self.external_parts:
             index = int(row["offset_ms"] // (self.segment_seconds * 1000))
             if index != self.seg_index:
@@ -316,7 +338,7 @@ class DanmakuSession:
 
 # ---------- 平台客户端注册 ----------
 
-def create_client(platform: str, url: str, cookie: str = ""):
+def create_client(platform: str, url: str, cookie: str = "", room_id: str = ""):
     from .bilibili import BilibiliDanmaku
     from .douyu import DouyuDanmaku
     from .douyin import DouyinDanmaku
@@ -331,6 +353,9 @@ def create_client(platform: str, url: str, cookie: str = ""):
     maker = makers.get(platform)
     if maker is None:
         return None
+    if platform == "douyu":
+        # 斗鱼短房号（85200）在弹幕服务器上收不到消息，要用解析出的真实房号
+        return maker(url, cookie, room_id=room_id)
     return maker(url, cookie)
 
 

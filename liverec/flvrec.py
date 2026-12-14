@@ -63,6 +63,9 @@ class FlvSink:
         self._file_base_ts: int | None = None   # 落盘时间轴的零点（每个文件一个）
         self._out_offset = 0                    # 时间戳整体跳变时，新流接在旧时间轴后面
         self._out_last_ts = 0                   # 本文件已写入的最大落盘时间戳
+        self.media_ms = 0                       # 之前所有文件累计的媒体时长
+        # 上面这行给弹幕对齐用：offset 要按视频自己的时间轴算，
+        # 不能按墙钟——CDN 会一次性塞一段缓冲，媒体时间比墙钟跑得快
         self._last_flush = 0.0
 
     # ---------- 文件 ----------
@@ -73,6 +76,15 @@ class FlvSink:
     @property
     def file_count(self) -> int:
         return len(self.files)
+
+    @property
+    def position(self) -> int:
+        """已经写进文件的内容的媒体位置（毫秒，从整场第一帧算起）。
+
+        弹幕的 `offset_ms` 用它而不是墙钟：虎牙建立连接时会先灌一段缓冲，
+        媒体时间比墙钟走得快，用墙钟算出来的 offset 会整体偏小（弹幕提前）。
+        """
+        return int(self.media_ms) + int(self._out_last_ts or 0)
 
     def _open_next(self) -> None:
         self._file_index += 1
@@ -106,6 +118,7 @@ class FlvSink:
             pass
         self._fh = None
         self.closed.append((self._path, int(self._out_last_ts)))
+        self.media_ms += int(self._out_last_ts or 0)
 
     # ---------- 写入 ----------
     def _to_out_ts(self, ts: int) -> int:

@@ -264,6 +264,7 @@ class RecordTask:
         self._flv_fmt_warned = False
         self._last_verdict = ""       # 这一次连接的结束判定（eof/fast/fail/empty/stop）
         self._line_hint_key = ""      # 上一次打过线路提示的 line_key（同一条线不重复打）
+        self._resolved_room_id = ""    # 解析出的真实房号（斗鱼短房号要靠它进弹幕房间）
         self._note_pending = False    # 这一次连接还没记账（任务被取消时由 _close_flv_sink 兜底）
     def snapshot(self) -> dict[str, Any]:
         if self.status == "recording" and self._live_since:
@@ -357,6 +358,7 @@ class RecordTask:
         self._flv_fmt_warned = False
         self._last_verdict = ""       # 这一次连接的结束判定（eof/fast/fail/empty/stop）
         self._line_hint_key = ""      # 上一次打过线路提示的 line_key（同一条线不重复打）
+        self._resolved_room_id = ""    # 解析出的真实房号（斗鱼短房号要靠它进弹幕房间）
         self._note_pending = False    # 这一次连接还没记账（任务被取消时由 _close_flv_sink 兜底）
         self.size = 0
         self.size_text = "0 B"
@@ -480,6 +482,7 @@ class RecordTask:
                 self._to_error(str(info["error"]))
                 await self._wait(cfg.check_interval())
                 continue
+            self._resolved_room_id = str(info.get("room_id") or "")
 
             if info.get("anchor_name"):
                 self.anchor = info["anchor_name"]
@@ -604,6 +607,7 @@ class RecordTask:
                 self._to_error(str(info["error"]))
                 await self._wait(cfg.check_interval())
                 continue
+            self._resolved_room_id = str(info.get("room_id") or "")
 
             if info.get("anchor_name"):
                 self.anchor = info["anchor_name"]
@@ -1602,7 +1606,8 @@ class RecordTask:
             return
         from .danmaku import DanmakuSession, create_client
 
-        client = create_client(self.platform, self.url, self.cfg.cookie(self.platform))
+        client = create_client(self.platform, self.url, self.cfg.cookie(self.platform),
+                              room_id=self._resolved_room_id)
         if client is None:
             self.danmaku_status = "unsupported"
             self.danmaku_note = "该平台暂不支持弹幕采集"
@@ -1618,6 +1623,9 @@ class RecordTask:
                 video_dir, self.room_id, self._on_danmaku,
                 danmaku_dir=self.cfg.danmaku_root(),
                 segment_seconds=int(getattr(self, "_split_time", 0) or 0),
+                # 虎牙 FLV 自己写文件，能把「视频现在到第几毫秒」告诉弹幕会话；
+                # 其它平台是 ffmpeg 拉流，拿不到这个位置，继续用墙钟。
+                position=self._danmaku_position if self.format == "flv" else None,
             )
             self.session_id = self._dm_session.session_id
             await self._dm_session.start()
@@ -1639,6 +1647,13 @@ class RecordTask:
         if self.danmaku_status == "live":
             self.danmaku_status = "closed"
         self.push(force=True)
+
+    def _danmaku_position(self) -> int:
+        """虎牙 FLV：当前已落盘内容对应的媒体位置（毫秒）。"""
+        sink = self._flv_sink
+        if sink is None:
+            return 0
+        return int(sink.position)
 
     def _on_danmaku(self, evt: dict) -> None:
         # 上一场会话收尾时可能还有几条事件在路上，丢掉它们：

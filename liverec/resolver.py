@@ -76,6 +76,16 @@ _DOUYU_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) "
              "Gecko/20100101 Firefox/124.0")
 
 
+def _douyu_real_rid(rid: str, cookie: str, proxy: str) -> str:
+    """短房号换成真实房号（85200 → 475252）；拿不到就原样返回。"""
+    try:
+        mobile = _douyu_mobile_page(rid, cookie, proxy)
+    except Exception:  # noqa: BLE001
+        return rid
+    real = str((mobile or {}).get("room_id") or "").strip()
+    return real or rid
+
+
 def _douyu_room_id(url: str) -> str:
     """从斗鱼链接里取数字房间号（支持 /12345、?rid=12345）。"""
     m = re.search(r"[?&]rid=(\d+)", url)
@@ -116,9 +126,11 @@ def _douyu_info(url: str, cookie: str, proxy: str) -> dict[str, Any]:
     proxies = {"http": proxy, "https": proxy} if proxy else None
     resp = requests.get(f"https://www.douyu.com/betard/{rid}", headers=headers,
                         proxies=proxies, timeout=20)
-    payload = resp.json()
-    room = payload.get("room") or {}
-    if not room:
+    payload = _json_object(resp, "房间信息接口")
+    if payload is None:
+        raise ResolveError("斗鱼返回了异常数据（可能被限流），稍后重试")
+    room = payload.get("room")
+    if not isinstance(room, dict) or not room:
         raise ResolveError("斗鱼未返回房间信息（房间号可能不存在）")
 
     room_id = str(room.get("room_id") or rid)
@@ -146,6 +158,22 @@ _DOUYU_PC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 def _proxies(proxy: str) -> dict | None:
     return {"http": proxy, "https": proxy} if proxy else None
+
+
+def _json_object(resp, tag: str) -> dict[str, Any] | None:
+    """把接口响应读成 dict；不是对象就返回 None。
+
+    斗鱼在被限流/风控时会偶尔返回 `"..."` 这种**JSON 字符串**（或直接甩一页
+    HTML 风控页）而不是对象，以前直接 .get() 会抛 `'str' object has no attribute
+    'get'`，整个房间就变成「解析失败」。这里统一挡掉；**不在这里打日志**——
+    短房号、限流这些情况本来就有别的兜底路径能成功，每次就记一条 WARN 会把
+    日志刷满。真失败时错误信息由调用方拼进 `ResolveError`。
+    """
+    try:
+        payload = resp.json()
+    except Exception:  # noqa: BLE001
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _douyu_mobile_page(rid: str, cookie: str, proxy: str) -> dict[str, Any]:
@@ -195,8 +223,11 @@ def _douyu_hls_preview(rid: str, cookie: str, proxy: str) -> tuple[int, str, str
     resp = requests.post(f"https://playweb.douyucdn.cn/lapi/live/hlsH5Preview/{rid}",
                         headers=headers, data={"rid": rid, "did": _DOUYU_DID},
                         proxies=_proxies(proxy), timeout=20)
-    body = resp.json()
-    info = body.get("data") or {}
+    body = _json_object(resp, "H5 预览接口")
+    if body is None:
+        return -1, "", "", f"斗鱼预览接口返回异常（HTTP {resp.status_code}）"
+    info = body.get("data")
+    info = info if isinstance(info, dict) else {}
     return (int(body.get("error") or 0), str(info.get("rtmp_url") or ""),
             str(info.get("rtmp_live") or ""), str(body.get("msg") or ""))
 
@@ -226,11 +257,14 @@ def _douyu_h5play(rid: str, rate: str, cookie: str, proxy: str) -> tuple[int, st
     if cookie:
         headers["Cookie"] = cookie
 
-    enc = requests.get(
+    enc = _json_object(requests.get(
         "https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption",
         params={"did": did}, headers=headers,
-        proxies=_proxies(proxy), timeout=20).json()
-    data = enc.get("data") or {}
+        proxies=_proxies(proxy), timeout=20), "签名接口")
+    if enc is None:
+        return -1, "", "斗鱼签名接口返回异常（可能被限流）"
+    data = enc.get("data")
+    data = data if isinstance(data, dict) else {}
     rand_str = str(data.get("rand_str") or "")
     key = str(data.get("key") or "")
     if not rand_str or not key:
@@ -257,12 +291,12 @@ def _douyu_h5play(rid: str, rate: str, cookie: str, proxy: str) -> tuple[int, st
     resp = requests.post(f"https://www.douyu.com/lapi/live/getH5PlayV1/{rid}",
                          data=form, headers=headers,
                          proxies=_proxies(proxy), timeout=20)
-    try:
-        body = resp.json()
-    except Exception:  # noqa: BLE001
+    body = _json_object(resp, "取流接口")
+    if body is None:
         return -1, "", f"斗鱼取流接口返回非 JSON（HTTP {resp.status_code}）"
     err = int(body.get("error") or 0)
-    info = body.get("data") or {}
+    info = body.get("data")
+    info = info if isinstance(info, dict) else {}
     if err != 0 or not info:
         return err, "", str(body.get("msg") or body.get("message") or "")
     base = str(info.get("rtmp_url") or "")
@@ -296,14 +330,67 @@ def _douyu_stream_url(rid: str, cookie: str, proxy: str, quality_code: str = "OD
     return f"{base}/{re.sub(r'\.m3u8(\?|$)', r'.flv\1', live)}"
 
 
+def _douyu_live_result(data: dict[str, Any], rid: str, quality_code: str,
+                       cookie: str, proxy: str) -> dict[str, Any]:
+    """移动页只给房号/昵称/标题、判不了开播：直接探一次取流。"""
+    try:
+        stream_url = _douyu_stream_url(rid, cookie, proxy, quality_code)
+    except ResolveError as exc:
+        data = dict(data)
+        data["is_live"] = False
+        data["error"] = str(exc)
+        return data
+    rate = _DOUYU_RATE.get(quality_code or "OD", "0")
+    requested = _QUALITY_LABEL.get(quality_code, quality_code)
+    result = {
+        "anchor_name": data.get("anchor_name", ""),
+        "is_live": True,
+        "title": data.get("title", ""),
+        "quality": quality_code,
+        "room_id": rid,
+        "flv_url": stream_url,
+        "record_url": stream_url,
+        "quality_actual": requested,
+    }
+    if rate not in ("0", ""):
+        result["quality_note"] = f"斗鱼按所选档位取流（rate={rate}，{requested}）"
+    return result
+
+
 def _resolve_douyu(url: str, quality_code: str, cookie: str, proxy: str) -> dict[str, Any]:
+    rid = _douyu_room_id(url)
+    data: Any = None
     try:
         data = _douyu_info(url, cookie, proxy)
     except Exception:  # noqa: BLE001 - betard 偶尔也会抽风，退回移动页
-        data = _douyu_mobile_page(_douyu_room_id(url), cookie, proxy)
+        data = None
+    if not isinstance(data, dict):
+        # 斗鱼的「短房号」（如 85200 → 475252）betard 只认真实房号，直接问短房号
+        # 会被风控成 HTML 提示页；移动页能换出真实房号，再用真实房号问 betard。
+        try:
+            mobile = _douyu_mobile_page(rid, cookie, proxy)
+        except Exception:  # noqa: BLE001
+            mobile = {}
+        real = str((mobile or {}).get("room_id") or "").strip()
+        if real and real != rid:
+            try:
+                data = _douyu_info(f"https://www.douyu.com/{real}", cookie, proxy)
+            except Exception:  # noqa: BLE001
+                data = None
+            if isinstance(data, dict):
+                data.setdefault("anchor_name", str(mobile.get("anchor_name") or ""))
+                data.setdefault("title", str(mobile.get("title") or ""))
+                rid = real
+        if not isinstance(data, dict):
+            data = mobile
+    if not isinstance(data, dict):
+        raise ResolveError("斗鱼没有返回房间信息（可能被限流），稍后重试")
+    if "is_live" not in data:
+        # 移动页不判开播：直接探取流接口，能拿到地址就是开播
+        return _douyu_live_result(data, rid, quality_code, cookie, proxy)
     if not data.get("is_live"):
         return data
-    rid = str(data.get("room_id") or _douyu_room_id(url))
+    rid = str(data.get("room_id") or rid)
     stream_url = _douyu_stream_url(rid, cookie, proxy, quality_code)
     rate = _DOUYU_RATE.get(quality_code or "OD", "0")
     result = {
@@ -311,6 +398,7 @@ def _resolve_douyu(url: str, quality_code: str, cookie: str, proxy: str) -> dict
         "is_live": True,
         "title": data.get("title", ""),
         "quality": quality_code,
+        "room_id": rid,
         "flv_url": stream_url,
         "record_url": stream_url,
     }
@@ -771,12 +859,24 @@ def _bili_qualities(room_id: str, cookie: str, proxy: str) -> list[dict[str, Any
 def _douyu_qualities(rid: str, cookie: str, proxy: str) -> list[dict[str, Any]]:
     import requests  # noqa: PLC0415
 
+    rid = _douyu_real_rid(rid, cookie, proxy)
     headers = {"User-Agent": _DOUYU_UA, "Referer": f"https://www.douyu.com/{rid}"}
     if cookie:
         headers["Cookie"] = cookie
     try:
-        room = (requests.get(f"https://www.douyu.com/betard/{rid}", headers=headers,
-                             proxies=_proxies(proxy), timeout=15).json().get("room") or {})
+        payload = _json_object(requests.get(f"https://www.douyu.com/betard/{rid}", headers=headers,
+                                            proxies=_proxies(proxy), timeout=15), "画质接口")
+        room = (payload or {}).get("room")
+        if not isinstance(room, dict):
+            room = {}
+        if not room:
+            real = _douyu_real_rid(rid, cookie, proxy)
+            if real and real != rid:
+                payload = _json_object(requests.get(f"https://www.douyu.com/betard/{real}", headers=headers,
+                                                    proxies=_proxies(proxy), timeout=15), "画质接口")
+                room = (payload or {}).get("room")
+                if not isinstance(room, dict):
+                    room = {}
     except Exception:  # noqa: BLE001
         return []
 
@@ -862,11 +962,26 @@ def _blocking_qualities(url: str, platform: str, cookie: str, proxy: str) -> dic
         info["qualities"] = _douyu_qualities(rid, cookie, proxy)
         try:
             room_info = _douyu_info(url, cookie, proxy)
-            info["anchor"] = room_info.get("anchor_name") or ""
-            info["title"] = room_info.get("title") or ""
-            info["isLive"] = bool(room_info.get("is_live"))
         except Exception:  # noqa: BLE001 - 房间信息拿不到不影响画质列表
-            pass
+            room_info = None
+        if not isinstance(room_info, dict):
+            # 短房号（85200 → 475252）：betard 被风控成 HTML，移动页换真实房号再探取流
+            try:
+                mobile = _douyu_mobile_page(rid, cookie, proxy)
+            except Exception:  # noqa: BLE001
+                mobile = {}
+            real = str((mobile or {}).get("room_id") or rid)
+            room_info = {"anchor_name": str((mobile or {}).get("anchor_name") or ""),
+                         "title": str((mobile or {}).get("title") or ""),
+                         "is_live": None}
+            try:
+                _douyu_stream_url(real, cookie, proxy)
+                room_info["is_live"] = True
+            except ResolveError:
+                room_info["is_live"] = False
+        info["anchor"] = room_info.get("anchor_name") or ""
+        info["title"] = room_info.get("title") or ""
+        info["isLive"] = bool(room_info.get("is_live"))
         info["note"] = ("斗鱼按所选档位真正切换码率（原画 / 蓝光 / 超清 / 高清 / 流畅），"
                         "档位来自房间的 multirates；平台没给的档位不会出现在列表里")
     elif platform == "douyin":
@@ -1020,6 +1135,8 @@ def _blocking_resolve(
         "is_live": True,
         "anchor_name": anchor,
         "title": title,
+        # 平台真实房号（斗鱼短房号 85200 → 475252；弹幕得用真实房号进房间）
+        "room_id": str(info.get("room_id") or ""),
         "record_url": record_url,
         "flv_url": info.get("flv_url"),
         "m3u8_url": info.get("m3u8_url"),

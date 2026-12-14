@@ -43,7 +43,7 @@
 
 - 四个平台（抖音 / B站 / 斗鱼 / 虎牙）都能收弹幕，卡片里点「弹幕」行就能展开看实时弹幕
 - 弹幕按场次写成 `jsonl`（带相对录制起点的毫秒偏移），方便事后对齐回放；开了分段录制时弹幕也跟着分段，每过「单段时长」换一个 `…_partNNN.jsonl`，序号与同场的视频分段一一对应
-- 每条弹幕只有 8 个字段：`session_id`（场次）、`ts_ms`（收到时刻）、`offset_ms`（距本场开录的毫秒偏移）、`type`、`user_id`、`nickname`、`content`、`color`（`0xRRGGBB`，`0` 表示平台默认色）
+- 每条弹幕只有 8 个字段：`session_id`（场次）、`ts_ms`（收到时刻）、`offset_ms`（这条弹幕在视频里的毫秒位置；虎牙按视频时间戳算，和画面严格对齐）、`type`、`user_id`、`nickname`、`content`、`color`（`0xRRGGBB`，`0` 表示平台默认色）
 - `user_id` 与 `color`：虎牙从 TARS 的 `MessageNotice` 里取（发送者 `uid` 在 sender 结构的 tag0，颜色在 `ContentFormat`/`BulletFormat` 的 tag5/tag6），斗鱼/B站/抖音取各自协议里的字段；卡片里的弹幕列表按原色渲染
 - 每张卡片可以单独开关弹幕；弹幕没开时卡片上不会显示这一行
 

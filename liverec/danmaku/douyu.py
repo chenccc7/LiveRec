@@ -64,13 +64,13 @@ class DouyuDanmaku:
     supported = True
     reason = ""
 
-    def __init__(self, url: str, cookie: str = ""):
+    def __init__(self, url: str, cookie: str = "", room_id: str = ""):
         self.url = url
         self.cookie = cookie
         m = re.search(r"rid=(\d+)", url)
         if not m:
             m = re.search(r"douyu\.com/(?:topic/)?(\d+)", url)
-        self.rid = m.group(1) if m else ""
+        self.rid = str(room_id or "").strip() or (m.group(1) if m else "")
         self._nick = ""
 
     async def run(self, emit: Callable[[dict], None]) -> None:
